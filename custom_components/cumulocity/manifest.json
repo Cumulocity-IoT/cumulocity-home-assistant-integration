@@ -1,6 +1,7 @@
 {
   "domain": "cumulocity",
   "name": "Cumulocity",
+  "categories": ["other_ecosystems"],
   "codeowners": ["@switschel"],
   "config_flow": true,
   "dependencies": [],
