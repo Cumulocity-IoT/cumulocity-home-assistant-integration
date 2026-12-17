@@ -118,6 +118,13 @@ class CumulocityClient:
         data = await self._request("POST", "/inventory/managedObjects", json=body)
         return data["id"]  # type: ignore[index]
 
+    async def delete_device(self, mo_id: str) -> None:
+        """Delete a managed object. A missing object counts as deleted."""
+        try:
+            await self._request("DELETE", f"/inventory/managedObjects/{mo_id}")
+        except CumulocityNotFoundError:
+            pass
+
     async def add_external_id(self, mo_id: str, ext_type: str, ext_id: str) -> None:
         """Attach an external ID to a managed object."""
         await self._request(

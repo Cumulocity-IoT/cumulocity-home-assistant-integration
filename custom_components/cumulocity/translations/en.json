@@ -52,5 +52,26 @@
         }
       }
     }
+  },
+  "issues": {
+    "device_removed": {
+      "title": "{name} is no longer forwarded to Cumulocity",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "{name} is no longer forwarded",
+            "description": "The device {name} was deselected, lost its label, or was removed from Home Assistant. It still exists in Cumulocity with its history. What should happen to it?",
+            "menu_options": {
+              "delete": "Delete it in Cumulocity (cannot be undone)",
+              "keep": "Keep it in Cumulocity"
+            }
+          }
+        },
+        "abort": {
+          "entry_not_loaded": "The Cumulocity integration is not loaded. Try again after it has started.",
+          "delete_failed": "Cumulocity could not delete the device. Check the connection and try again."
+        }
+      }
+    }
   }
 }

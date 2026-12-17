@@ -7,7 +7,7 @@ Implementation notes (deviations from the plan below):
 - The minimum interval and deadband apply to numeric measurements only. Events and alarms are sent on every actual state change. Attribute-only changes are ignored.
 - `unavailable` and `unknown` update the state fragment only. No `c8y_Availability` mapping yet.
 - Auth failures use Home Assistant's reauth flow instead of a Repairs issue.
-- Deleting Cumulocity devices on removal is not implemented.
+- Devices that are no longer selected (deselected, label removed, or deleted in Home Assistant) raise a Repairs issue. The user chooses to delete the device in Cumulocity or keep it. Pending data for such devices is dropped. Not covered: removing the whole integration entry.
 
 
 ## 1. Goals
@@ -62,8 +62,8 @@ For each selected HA device, create a managed object on first sync, matched by e
 | HA entity | C8Y object | Details |
 |---|---|---|
 | `sensor` with numeric state and `device_class` | Measurement + fragment | Latest value and unit also written as a fragment (see 4.3). Measurement: fragment = entity ID slug, series = device class (for example `temperature`, or `state` if none), with `value` and `unit` from `unit_of_measurement`. Example: `{"living_room_temp": {"temperature": {"value": 21.4, "unit": "°C"}}}`. `time` from `last_changed`. |
-| `sensor` non-numeric | Event + fragment | Event type `c8y_HomeAssistantSensorState`, text = `<friendly name> changed to <state>`. Latest state also written as a fragment (see 4.3). |
-| `binary_sensor` | Event + fragment | Event type `c8y_HomeAssistantBinaryState`, text = `<friendly name> changed to <state>` (for example `Front door changed to on`). The `c8y_HomeAssistantEntity` fragment on the event holds entity ID, friendly name, state, previous state, and device class. Latest state also written as a fragment (see 4.3). |
+| `sensor` non-numeric | Event + fragment | Event type `c8y_HomeAssistantSensorState`, text = `<friendly name> changed to "<state>"`. Latest state also written as a fragment (see 4.3). |
+| `binary_sensor` | Event + fragment | Event type `c8y_HomeAssistantBinaryState`, text = `<friendly name> changed to "<state>"` (for example `Front door changed to "on"`). The `c8y_HomeAssistantEntity` fragment on the event holds entity ID, friendly name, state, previous state, and device class. Latest state also written as a fragment (see 4.3). |
 | `binary_sensor` safety classes (`smoke`, `gas`, `moisture`, `problem`, `tamper`) | Alarm (in addition to event + fragment) | Optional per-entity setting. Raised on `on`, cleared on `off`. Default severity MAJOR. |
 | `unavailable` / `unknown` | Availability | Maps to `c8y_Availability`, no measurement is sent. |
 

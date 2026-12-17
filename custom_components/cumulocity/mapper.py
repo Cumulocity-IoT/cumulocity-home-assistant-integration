@@ -95,13 +95,13 @@ def build_event(
     """Build an event payload without the 'source' field.
 
     The text names the entity and the state it changed to, e.g.
-    "Front door changed to on".
+    'Front door changed to "on"'.
     """
     name = name or entity_id
     event: dict[str, Any] = {
         "type": BINARY_EVENT_TYPE if domain == "binary_sensor" else SENSOR_EVENT_TYPE,
         "time": time,
-        "text": f"{name} changed to {state}",
+        "text": f'{name} changed to "{state}"',
         "c8y_HomeAssistantEntity": {
             "entity_id": entity_id,
             "friendly_name": name,
@@ -125,7 +125,7 @@ def build_alarm(entity_id: str, name: str, time: str) -> dict[str, Any]:
     return {
         "type": alarm_type(entity_id),
         "time": time,
-        "text": f"{name} is on",
+        "text": f'{name} changed to "on"',
         "severity": "MAJOR",
         "status": "ACTIVE",
     }

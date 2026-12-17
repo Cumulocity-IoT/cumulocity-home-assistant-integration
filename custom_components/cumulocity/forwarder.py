@@ -17,6 +17,7 @@ from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import instance_id
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_time_interval,
@@ -71,6 +72,8 @@ class Forwarder:
         self._instance_id = ""
         # ha_device_id -> managed object id
         self._device_ids: dict[str, str] = {}
+        self._device_names: dict[str, str] = {}
+        self._selected: set[str] = set()
         # entity_id -> ha_device_id
         self._entities: dict[str, str] = {}
         self._measurements: deque[dict[str, Any]] = deque(maxlen=MAX_BUFFER)
@@ -107,10 +110,12 @@ class Forwarder:
         self._instance_id = await instance_id.async_get(self.hass)
         stored = await self._store.async_load() or {}
         self._device_ids = dict(stored.get("devices", {}))
+        self._device_names = dict(stored.get("names", {}))
         self._measurements.extend(stored.get("measurements", []))
         self._messages.extend(stored.get("messages", []))
 
         self._resolve_entities()
+        self._check_removed_devices()
         self._subscribe_states()
         self._unsubs.append(
             async_track_time_interval(
@@ -148,15 +153,12 @@ class Forwarder:
         self._resolve_entities()
         if set(self._entities) == before:
             return
+        self._check_removed_devices()
         self._subscribe_states()
         for entity_id in set(self._entities) - before:
             state = self.hass.states.get(entity_id)
             if state is not None:
                 self._process_state(state, None, initial=True)
-        selected = set(self._entities.values())
-        for device_id in list(self._fragments):
-            if device_id not in selected:
-                del self._fragments[device_id]
         self.hass.async_create_task(self.async_flush())
 
     async def async_stop(self) -> None:
@@ -173,6 +175,7 @@ class Forwarder:
     def _snapshot(self) -> dict[str, Any]:
         return {
             "devices": self._device_ids,
+            "names": self._device_names,
             "measurements": list(self._measurements),
             "messages": list(self._messages),
         }
@@ -196,7 +199,8 @@ class Forwarder:
     def _resolve_entities(self) -> None:
         ent_reg = er.async_get(self.hass)
         self._entities.clear()
-        for device_id in self._selected_device_ids():
+        self._selected = self._selected_device_ids()
+        for device_id in self._selected:
             for ent in er.async_entries_for_device(ent_reg, device_id):
                 if ent.domain in FORWARDED_DOMAINS and ent.disabled_by is None:
                     self._entities[ent.entity_id] = device_id
@@ -418,6 +422,63 @@ class Forwarder:
                 missing.add(device_id)
         return missing
 
+    # ---------------------------------------------------- deselected devices
+
+    @staticmethod
+    def _issue_id(entry_id: str, device_id: str) -> str:
+        return f"device_removed_{entry_id}_{device_id}"
+
+    def _check_removed_devices(self) -> None:
+        """Ask the user what to do with Cumulocity devices that are no longer selected."""
+        # Nothing for deselected devices is sent any more.
+        self._measurements = deque(
+            (i for i in self._measurements if i["device_id"] in self._selected), maxlen=MAX_BUFFER
+        )
+        self._messages = deque(
+            (i for i in self._messages if i["device_id"] in self._selected), maxlen=MAX_BUFFER
+        )
+        for device_id in list(self._fragments):
+            if device_id not in self._selected:
+                del self._fragments[device_id]
+
+        for device_id in self._device_ids:
+            issue_id = self._issue_id(self.entry.entry_id, device_id)
+            if device_id in self._selected:
+                ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            else:
+                ir.async_create_issue(
+                    self.hass,
+                    DOMAIN,
+                    issue_id,
+                    is_fixable=True,
+                    severity=ir.IssueSeverity.WARNING,
+                    translation_key="device_removed",
+                    translation_placeholders={
+                        "name": self._device_names.get(device_id, device_id)
+                    },
+                    data={"entry_id": self.entry.entry_id, "device_id": device_id},
+                )
+
+    def _drop_device(self, device_id: str) -> None:
+        self._device_ids.pop(device_id, None)
+        self._device_names.pop(device_id, None)
+        ir.async_delete_issue(self.hass, DOMAIN, self._issue_id(self.entry.entry_id, device_id))
+        self._schedule_save()
+
+    async def async_delete_device(self, device_id: str) -> None:
+        """Delete the device in Cumulocity. Raises CumulocityError on failure."""
+        mo_id = self._device_ids.get(device_id)
+        if mo_id is not None:
+            await self.client.delete_device(mo_id)
+        self._drop_device(device_id)
+
+    def async_keep_device(self, device_id: str) -> None:
+        """Keep the device in Cumulocity and stop tracking it.
+
+        If it is selected again later it is matched by its external ID.
+        """
+        self._drop_device(device_id)
+
     # ------------------------------------------------------------------ devices
 
     def _external_id(self, device_id: str) -> str:
@@ -480,5 +541,6 @@ class Forwarder:
         else:
             await self.client.update_managed_object(mo_id, body)
         self._device_ids[device_id] = mo_id
+        self._device_names[device_id] = body["name"]
         self._schedule_save()
         return mo_id

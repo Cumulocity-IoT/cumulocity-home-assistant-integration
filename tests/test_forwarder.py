@@ -125,3 +125,47 @@ def test_one_missing_device_does_not_block_others():
         assert not fwd._measurements
 
     asyncio.run(main())
+
+
+def test_deselected_device_raises_issue_and_drops_pending_data():
+    async def main():
+        client = FakeClient()
+        fwd = make_forwarder(client)
+        fwd._device_ids = {"dev1": "m1", "dev2": "m2"}
+        fwd._device_names = {"dev1": "Door", "dev2": "Garage"}
+        fwd._selected = {"dev2"}
+        fwd._measurements.append({"device_id": "dev1", "data": {}})
+        fwd._measurements.append({"device_id": "dev2", "data": {}})
+        fwd._messages.append({"kind": "event", "device_id": "dev1", "data": {}})
+        fwd._fragments = {"dev1": {"a": 1}, "dev2": {"b": 2}}
+        ir = forwarder_mod.ir
+        ir.reset_mock()
+        fwd._check_removed_devices()
+        assert [i["device_id"] for i in fwd._measurements] == ["dev2"]
+        assert not fwd._messages
+        assert list(fwd._fragments) == ["dev2"]
+        assert ir.async_create_issue.call_count == 1
+        assert ir.async_create_issue.call_args.kwargs["translation_placeholders"] == {"name": "Door"}
+        assert ir.async_delete_issue.call_count == 1  # dev2 is still selected
+
+    asyncio.run(main())
+
+
+def test_delete_and_keep():
+    async def main():
+        client = FakeClient()
+        deleted = []
+
+        async def delete_device(mo_id):
+            deleted.append(mo_id)
+
+        client.delete_device = delete_device
+        fwd = make_forwarder(client)
+        fwd._device_ids = {"dev1": "m1", "dev2": "m2"}
+        fwd._device_names = {"dev1": "Door", "dev2": "Garage"}
+        await fwd.async_delete_device("dev1")
+        fwd.async_keep_device("dev2")
+        assert deleted == ["m1"]  # keep must not delete anything
+        assert fwd._device_ids == {} and fwd._device_names == {}
+
+    asyncio.run(main())

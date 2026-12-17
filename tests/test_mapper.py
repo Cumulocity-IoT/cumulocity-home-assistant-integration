@@ -61,6 +61,7 @@ def test_alarm():
     assert not mapper.is_alarm_entity("sensor", "smoke")
     a = mapper.build_alarm("binary_sensor.kitchen_smoke", "Kitchen smoke", "t")
     assert a["type"] == "c8y_HomeAssistant_kitchen_smoke"
+    assert a["text"] == 'Kitchen smoke changed to "on"'
     assert a["severity"] == "MAJOR" and a["status"] == "ACTIVE"
 
 
@@ -69,7 +70,7 @@ def test_event_text_uses_friendly_name_and_state():
         "binary_sensor.front_door", "binary_sensor", "on", "door", "t",
         name="Front door", previous_state="off",
     )
-    assert e["text"] == "Front door changed to on"
+    assert e["text"] == 'Front door changed to "on"'
     assert e["c8y_HomeAssistantEntity"]["previous_state"] == "off"
     fallback = mapper.build_event("sensor.mode", "sensor", "eco", None, "t")
-    assert fallback["text"] == "sensor.mode changed to eco"
+    assert fallback["text"] == 'sensor.mode changed to "eco"'
