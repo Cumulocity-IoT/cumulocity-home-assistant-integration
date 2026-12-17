@@ -22,8 +22,8 @@ async def async_get_config_entry_diagnostics(
     return {
         "entry": async_redact_data(dict(entry.data), TO_REDACT),
         "options": dict(entry.options),
-        "forwarded_entities": sorted(forwarder._entities),  # noqa: SLF001
-        "buffered_measurements": len(forwarder._measurements),  # noqa: SLF001
-        "buffered_messages": len(forwarder._messages),  # noqa: SLF001
+        "forwarded_entities": sorted(forwarder._entities),
+        "buffered_measurements": len(forwarder._measurements),
+        "buffered_messages": len(forwarder._messages),
         "last_error": forwarder.last_error,
     }

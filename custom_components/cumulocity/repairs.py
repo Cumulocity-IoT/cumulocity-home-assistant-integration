@@ -9,7 +9,6 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResult
 
 from .client import CumulocityError
-from .const import DOMAIN
 
 
 class DeviceRemovedRepairFlow(RepairsFlow):
@@ -27,7 +26,7 @@ class DeviceRemovedRepairFlow(RepairsFlow):
         forwarder = self._forwarder()
         if forwarder is None:
             return self.async_abort(reason="entry_not_loaded")
-        name = forwarder._device_names.get(self._device_id, self._device_id)  # noqa: SLF001
+        name = forwarder._device_names.get(self._device_id, self._device_id)
         return self.async_show_menu(
             step_id="init",
             menu_options=["delete", "keep"],

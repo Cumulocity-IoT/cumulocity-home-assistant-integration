@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
-from typing import Any, Optional
+from typing import Any
 from urllib.parse import quote
 
 import aiohttp
@@ -53,9 +52,9 @@ class CumulocityClient:
         *,
         json: Any = None,
         content_type: str = JSON,
-        params: Optional[dict[str, str]] = None,
+        params: dict[str, str] | None = None,
         allow_404: bool = False,
-    ) -> Optional[dict[str, Any]]:
+    ) -> dict[str, Any] | None:
         headers = {"Accept": JSON}
         if json is not None:
             headers["Content-Type"] = content_type
@@ -86,7 +85,7 @@ class CumulocityClient:
                     return await resp.json(content_type=None)
                 except (aiohttp.ContentTypeError, ValueError):
                     return {}
-        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+        except (TimeoutError, aiohttp.ClientError) as err:
             raise CumulocityConnectionError(str(err) or type(err).__name__) from err
 
     async def validate(self) -> str:
@@ -94,7 +93,7 @@ class CumulocityClient:
         data = await self._request("GET", "/tenant/currentTenant")
         return (data or {}).get("name", "")
 
-    async def find_by_external_id(self, ext_type: str, ext_id: str) -> Optional[str]:
+    async def find_by_external_id(self, ext_type: str, ext_id: str) -> str | None:
         """Return the managed object ID for an external ID, or None."""
         data = await self._request(
             "GET",

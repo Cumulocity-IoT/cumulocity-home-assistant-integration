@@ -6,7 +6,7 @@ This module must not import Home Assistant, so it stays easy to test.
 from __future__ import annotations
 
 import math
-from typing import Any, Optional
+from typing import Any
 
 from .const import (
     ALARM_DEVICE_CLASSES,
@@ -25,7 +25,7 @@ def entity_slug(entity_id: str) -> str:
     return entity_id.split(".", 1)[1]
 
 
-def parse_numeric(state: str, device_class: Optional[str]) -> Optional[float]:
+def parse_numeric(state: str, device_class: str | None) -> float | None:
     """Return the numeric value of a sensor state, or None if not numeric."""
     if device_class in NON_NUMERIC_DEVICE_CLASSES or state in UNAVAILABLE_STATES:
         return None
@@ -38,7 +38,7 @@ def parse_numeric(state: str, device_class: Optional[str]) -> Optional[float]:
     return value
 
 
-def is_alarm_entity(domain: str, device_class: Optional[str]) -> bool:
+def is_alarm_entity(domain: str, device_class: str | None) -> bool:
     """Return True if the entity can raise an alarm."""
     return domain == "binary_sensor" and device_class in ALARM_DEVICE_CLASSES
 
@@ -46,9 +46,9 @@ def is_alarm_entity(domain: str, device_class: Optional[str]) -> bool:
 def state_fragment_entry(
     entity_id: str,
     state: str,
-    value: Optional[float],
-    unit: Optional[str],
-    device_class: Optional[str],
+    value: float | None,
+    unit: str | None,
+    device_class: str | None,
     last_changed: str,
 ) -> dict[str, Any]:
     """Build the entry stored under c8y_HomeAssistantState.<slug>."""
@@ -67,8 +67,8 @@ def state_fragment_entry(
 def build_measurement(
     entity_id: str,
     value: float,
-    unit: Optional[str],
-    device_class: Optional[str],
+    unit: str | None,
+    device_class: str | None,
     time: str,
 ) -> dict[str, Any]:
     """Build a measurement payload without the 'source' field."""
@@ -87,10 +87,10 @@ def build_event(
     entity_id: str,
     domain: str,
     state: str,
-    device_class: Optional[str],
+    device_class: str | None,
     time: str,
-    name: Optional[str] = None,
-    previous_state: Optional[str] = None,
+    name: str | None = None,
+    previous_state: str | None = None,
 ) -> dict[str, Any]:
     """Build an event payload without the 'source' field.
 

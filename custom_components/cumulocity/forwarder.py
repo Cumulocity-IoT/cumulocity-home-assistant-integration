@@ -7,17 +7,18 @@ import logging
 import time as time_mod
 from collections import deque
 from datetime import timedelta
-from typing import Any, Optional
+from functools import partial
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, State, callback
-from homeassistant.helpers.device_registry import EVENT_DEVICE_REGISTRY_UPDATED
-from homeassistant.helpers.entity_registry import EVENT_ENTITY_REGISTRY_UPDATED
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import instance_id
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.device_registry import EVENT_DEVICE_REGISTRY_UPDATED
+from homeassistant.helpers.entity_registry import EVENT_ENTITY_REGISTRY_UPDATED
 from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_time_interval,
@@ -81,9 +82,9 @@ class Forwarder:
         self._fragments: dict[str, dict[str, Any]] = {}
         self._last_sent: dict[str, tuple[float, float]] = {}
         self._unsubs: list[CALLBACK_TYPE] = []
-        self._state_unsub: Optional[CALLBACK_TYPE] = None
+        self._state_unsub: CALLBACK_TYPE | None = None
         self._lock = asyncio.Lock()
-        self.last_error: Optional[str] = None
+        self.last_error: str | None = None
 
     # ------------------------------------------------------------------ options
 
@@ -209,14 +210,14 @@ class Forwarder:
 
     @callback
     def _handle_state_change(self, event: Event) -> None:
-        new_state: Optional[State] = event.data.get("new_state")
-        old_state: Optional[State] = event.data.get("old_state")
+        new_state: State | None = event.data.get("new_state")
+        old_state: State | None = event.data.get("old_state")
         if new_state is None:
             return
         self._process_state(new_state, old_state)
 
     def _process_state(
-        self, state: State, old_state: Optional[State], initial: bool = False
+        self, state: State, old_state: State | None, initial: bool = False
     ) -> None:
         entity_id = state.entity_id
         device_id = self._entities.get(entity_id)
@@ -355,12 +356,17 @@ class Forwarder:
         while self._messages:
             item = self._messages[0]
             try:
-                await self._with_device(item["device_id"], lambda mo_id: self._send_message(mo_id, item))
+                await self._with_device(
+                    item["device_id"], partial(self._send_message, item=item)
+                )
             except (CumulocityAuthError, CumulocityConnectionError):
                 raise
             except CumulocityError as err:
                 _LOGGER.error("Dropping %s that Cumulocity rejected: %s", item["kind"], err)
             self._messages.popleft()
+
+    async def _update_state(self, mo_id: str, entries: dict[str, Any]) -> None:
+        await self.client.update_managed_object(mo_id, {STATE_FRAGMENT: entries})
 
     async def _send_message(self, mo_id: str, item: dict[str, Any]) -> None:
         if item["kind"] == "event":
@@ -378,9 +384,7 @@ class Forwarder:
             try:
                 await self._with_device(
                     device_id,
-                    lambda mo_id: self.client.update_managed_object(
-                        mo_id, {STATE_FRAGMENT: entries}
-                    ),
+                    partial(self._update_state, entries=entries),
                 )
             except (CumulocityAuthError, CumulocityConnectionError):
                 raise
