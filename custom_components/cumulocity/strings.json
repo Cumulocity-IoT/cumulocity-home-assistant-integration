@@ -1,0 +1,56 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Cumulocity",
+        "description": "Use a Cumulocity user that is allowed to create devices.",
+        "data": {
+          "url": "Tenant URL",
+          "tenant": "Tenant ID",
+          "username": "Username",
+          "password": "Password"
+        },
+        "data_description": {
+          "url": "For example https://mytenant.cumulocity.com",
+          "tenant": "For example t12345"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate with Cumulocity",
+        "description": "Enter a new password for {username}.",
+        "data": {
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to Cumulocity",
+      "invalid_auth": "Invalid tenant, username, or password",
+      "https_required": "The tenant URL must use HTTPS"
+    },
+    "abort": {
+      "already_configured": "This tenant is already configured",
+      "reauth_successful": "Re-authentication was successful"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Devices to forward",
+        "description": "Devices that carry the selected label, and devices picked below, have their sensors and binary sensors sent to Cumulocity. Labels on entities are ignored.",
+        "data": {
+          "label": "Label",
+          "devices": "Additional devices",
+          "min_interval": "Minimum interval between measurements",
+          "deadband": "Deadband for numeric values",
+          "alarms": "Raise alarms for safety binary sensors"
+        },
+        "data_description": {
+          "label": "Create a label such as cumulocity and assign it to devices. Changes apply immediately.",
+          "min_interval": "Numeric values arriving faster than this are not sent as measurements. The latest value is still kept on the device.",
+          "deadband": "Skip measurements that differ from the last sent value by less than this. 0 disables it."
+        }
+      }
+    }
+  }
+}
