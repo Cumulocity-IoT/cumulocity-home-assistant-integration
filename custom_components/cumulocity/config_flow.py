@@ -20,16 +20,21 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .client import CumulocityAuthError, CumulocityClient, CumulocityError
 from .const import (
     CONF_ALARMS,
+    CONF_CONTROL,
+    CONF_CONTROL_SENSITIVE,
     CONF_DEADBAND,
     CONF_DEVICES,
     CONF_LABEL,
     CONF_MIN_INTERVAL,
+    CONF_POLL_INTERVAL,
     CONF_TENANT,
     DEFAULT_ALARMS,
+    DEFAULT_CONTROL,
+    DEFAULT_CONTROL_SENSITIVE,
     DEFAULT_DEADBAND,
     DEFAULT_MIN_INTERVAL,
+    DEFAULT_POLL_INTERVAL,
     DOMAIN,
-    FORWARDED_DOMAINS,
 )
 
 
@@ -152,12 +157,7 @@ class CumulocityOptionsFlow(OptionsFlow):
                     vol.Optional(
                         CONF_DEVICES, default=opts.get(CONF_DEVICES, [])
                     ): selector.DeviceSelector(
-                        selector.DeviceSelectorConfig(
-                            multiple=True,
-                            entity=[
-                                selector.EntityFilterSelectorConfig(domain=list(FORWARDED_DOMAINS))
-                            ],
-                        )
+                        selector.DeviceSelectorConfig(multiple=True)
                     ),
                     vol.Required(
                         CONF_MIN_INTERVAL,
@@ -179,6 +179,22 @@ class CumulocityOptionsFlow(OptionsFlow):
                     vol.Required(
                         CONF_ALARMS, default=opts.get(CONF_ALARMS, DEFAULT_ALARMS)
                     ): bool,
+                    vol.Required(
+                        CONF_CONTROL, default=opts.get(CONF_CONTROL, DEFAULT_CONTROL)
+                    ): bool,
+                    vol.Required(
+                        CONF_CONTROL_SENSITIVE,
+                        default=opts.get(CONF_CONTROL_SENSITIVE, DEFAULT_CONTROL_SENSITIVE),
+                    ): bool,
+                    vol.Required(
+                        CONF_POLL_INTERVAL,
+                        default=opts.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL),
+                    ): selector.NumberSelector(
+                        selector.NumberSelectorConfig(
+                            min=1, max=3600, step=1, unit_of_measurement="s",
+                            mode=selector.NumberSelectorMode.BOX,
+                        )
+                    ),
                 }
             ),
         )

@@ -25,7 +25,7 @@ from homeassistant.helpers.event import (
 )
 from homeassistant.helpers.storage import Store
 
-from . import mapper
+from . import domains, mapper
 from .client import (
     CumulocityAuthError,
     CumulocityClient,
@@ -34,26 +34,38 @@ from .client import (
     CumulocityNotFoundError,
 )
 from .const import (
+    AGENT_FRAGMENT,
     CONF_ALARMS,
+    CONF_CONTROL,
+    CONF_CONTROL_SENSITIVE,
     CONF_DEADBAND,
     CONF_DEVICES,
     CONF_LABEL,
     CONF_MIN_INTERVAL,
+    CONF_POLL_INTERVAL,
+    CONTROL_FRAGMENT_PREFIX,
     DEFAULT_ALARMS,
+    DEFAULT_CONTROL,
+    DEFAULT_CONTROL_SENSITIVE,
     DEFAULT_DEADBAND,
     DEFAULT_MIN_INTERVAL,
+    DEFAULT_POLL_INTERVAL,
     DEVICE_TYPE,
     DOMAIN,
     EXTERNAL_ID_TYPE,
     FLUSH_INTERVAL,
-    FORWARDED_DOMAINS,
     INFO_FRAGMENT,
+    LEGACY_STATE_FRAGMENT,
     MAX_BUFFER,
     MEASUREMENT_BATCH_SIZE,
+    OPERATION_FRAGMENT,
     SAVE_DELAY,
-    STATE_FRAGMENT,
+    SENSOR_DOMAINS,
+    STATE_FRAGMENT_PREFIX,
     STORAGE_VERSION,
+    SUPPORTED_OPERATIONS,
 )
+from .operations import OperationHandler
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -79,7 +91,17 @@ class Forwarder:
         self._entities: dict[str, str] = {}
         self._measurements: deque[dict[str, Any]] = deque(maxlen=MAX_BUFFER)
         self._messages: deque[dict[str, Any]] = deque(maxlen=MAX_BUFFER)  # events, alarms
+        # Pending root-level fragments per device (fragment name -> value, None removes it).
+        # Cumulocity replaces a top-level fragment, so each entity has its own fragments.
         self._fragments: dict[str, dict[str, Any]] = {}
+        # Latest value of every fragment written, to resend after a device is recreated.
+        self._current: dict[str, dict[str, Any]] = {}
+        self._known: dict[str, set[str]] = {}  # device -> entity keys with fragments
+        self._legacy_cleared: set[str] = set()
+        # device -> entity key -> control fragment, used to validate operations
+        self._caps: dict[str, dict[str, dict[str, Any]]] = {}
+        self._ops_declared: dict[str, bool] = {}
+        self._operations: OperationHandler | None = None
         self._last_sent: dict[str, tuple[float, float]] = {}
         self._unsubs: list[CALLBACK_TYPE] = []
         self._state_unsub: CALLBACK_TYPE | None = None
@@ -103,6 +125,18 @@ class Forwarder:
     @property
     def _alarms(self) -> bool:
         return bool(self._opts.get(CONF_ALARMS, DEFAULT_ALARMS))
+
+    @property
+    def _control(self) -> bool:
+        return bool(self._opts.get(CONF_CONTROL, DEFAULT_CONTROL))
+
+    @property
+    def _control_sensitive(self) -> bool:
+        return bool(self._opts.get(CONF_CONTROL_SENSITIVE, DEFAULT_CONTROL_SENSITIVE))
+
+    @property
+    def _poll_interval(self) -> float:
+        return max(1.0, float(self._opts.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL)))
 
     # ---------------------------------------------------------------- lifecycle
 
@@ -137,6 +171,11 @@ class Forwarder:
             if state is not None:
                 self._process_state(state, None, initial=True)
         self.hass.async_create_task(self.async_flush())
+        if self._control:
+            self._operations = OperationHandler(
+                self.hass, self.client, self, self._poll_interval
+            )
+            await self._operations.async_start()
 
     def _subscribe_states(self) -> None:
         if self._state_unsub is not None:
@@ -155,6 +194,7 @@ class Forwarder:
         if set(self._entities) == before:
             return
         self._check_removed_devices()
+        self._prune_fragments()
         self._subscribe_states()
         for entity_id in set(self._entities) - before:
             state = self.hass.states.get(entity_id)
@@ -167,6 +207,9 @@ class Forwarder:
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
+        if self._operations is not None:
+            self._operations.async_stop()
+            self._operations = None
         if self._state_unsub is not None:
             self._state_unsub()
             self._state_unsub = None
@@ -203,7 +246,7 @@ class Forwarder:
         self._selected = self._selected_device_ids()
         for device_id in self._selected:
             for ent in er.async_entries_for_device(ent_reg, device_id):
-                if ent.domain in FORWARDED_DOMAINS and ent.disabled_by is None:
+                if ent.disabled_by is None:
                     self._entities[ent.entity_id] = device_id
 
     # ------------------------------------------------------------ state changes
@@ -224,6 +267,9 @@ class Forwarder:
         if device_id is None:
             return
         domain = entity_id.split(".", 1)[0]
+        if domain not in SENSOR_DOMAINS:
+            self._process_control(state, old_state, device_id, domain, initial)
+            return
         device_class = state.attributes.get("device_class")
         unit = state.attributes.get("unit_of_measurement")
         when = state.last_changed.isoformat()
@@ -231,10 +277,14 @@ class Forwarder:
         state_changed = old_state is None or old_state.state != state.state
 
         # Latest state is always kept current on the managed object.
-        self._fragments.setdefault(device_id, {})[mapper.entity_slug(entity_id)] = (
+        key = mapper.entity_key(entity_id)
+        self._known.setdefault(device_id, set()).add(key)
+        self._set_fragment(
+            device_id,
+            STATE_FRAGMENT_PREFIX + key,
             mapper.state_fragment_entry(
                 entity_id, state.state, value, unit, device_class, when
-            )
+            ),
         )
 
         if not state_changed and not initial:
@@ -288,6 +338,182 @@ class Forwarder:
                         }
                     )
         self._schedule_save()
+
+    def _set_fragment(self, device_id: str, name: str, value: Any) -> None:
+        """Queue a root-level fragment for the device (None removes it)."""
+        self._fragments.setdefault(device_id, {})[name] = value
+        current = self._current.setdefault(device_id, {})
+        if value is None:
+            current.pop(name, None)
+        else:
+            current[name] = value
+
+    def _process_control(
+        self, state: State, old_state: State | None, device_id: str, domain: str, initial: bool
+    ) -> None:
+        """Forward a controllable (or any other non-sensor) entity."""
+        entity_id = state.entity_id
+        spec = domains.spec_for(domain)
+        attrs = state.attributes
+        key = mapper.entity_key(entity_id)
+        name = attrs.get("friendly_name") or entity_id
+        when = state.last_changed.isoformat()
+        updated = state.last_updated.isoformat()
+        temp_unit = self.hass.config.units.temperature_unit
+        self._known.setdefault(device_id, set()).add(key)
+
+        self._set_fragment(
+            device_id,
+            STATE_FRAGMENT_PREFIX + key,
+            mapper.control_state_entry(spec, entity_id, state.state, attrs, when, updated),
+        )
+        if state.state in mapper.UNAVAILABLE_STATES:
+            self._sync_operations(device_id, spec)
+            return  # keep the last known capabilities
+        self._update_capabilities(device_id, key, spec, entity_id, attrs, temp_unit)
+
+        fresh = initial or old_state is None
+        old_attrs = {} if fresh else old_state.attributes
+        # Measurements for numeric values that changed.
+        numbers = mapper.extract_numeric(spec, state.state, attrs, temp_unit)
+        old_numbers = (
+            {} if fresh else mapper.extract_numeric(spec, old_state.state, old_attrs, temp_unit)
+        )
+        for series, (value, unit) in numbers.items():
+            if not fresh and old_numbers.get(series, (None,))[0] == value:
+                continue
+            if self._throttled(f"{entity_id}#{series}", value):
+                continue
+            self._measurements.append(
+                {
+                    "device_id": device_id,
+                    "data": mapper.build_control_measurement(entity_id, series, value, unit, updated),
+                }
+            )
+        # Events for the main state and for discrete attributes.
+        known = domains.is_known(domain)
+        state_changed = fresh or old_state.state != state.state
+        if (
+            state_changed
+            and spec.state_event
+            and state.state not in spec.transient
+        ):
+            self._messages.append(
+                {
+                    "kind": "event",
+                    "device_id": device_id,
+                    "data": mapper.build_control_event(
+                        entity_id, domain, name, state.state, when, known,
+                        previous=old_state.state if old_state else None,
+                    ),
+                }
+            )
+        if not fresh:
+            for attribute in spec.events:
+                new, old = attrs.get(attribute), old_attrs.get(attribute)
+                if new is None or new == old:
+                    continue
+                self._messages.append(
+                    {
+                        "kind": "event",
+                        "device_id": device_id,
+                        "data": mapper.build_control_event(
+                            entity_id, domain, name, state.state, updated, known,
+                            attribute=attribute, value=new, previous=old,
+                        ),
+                    }
+                )
+        # Alarms (for example a jammed lock), raised and cleared with the state.
+        if self._alarms:
+            severity = spec.alarms.get(state.state)
+            if severity:
+                if state_changed:
+                    self._messages.append(
+                        {
+                            "kind": "alarm_raise",
+                            "device_id": device_id,
+                            "data": mapper.build_alarm(
+                                entity_id, name, when, state.state, severity
+                            ),
+                        }
+                    )
+            elif state_changed and not fresh and old_state.state in spec.alarms:
+                self._messages.append(
+                    {
+                        "kind": "alarm_clear",
+                        "device_id": device_id,
+                        "data": {"type": mapper.alarm_type(entity_id)},
+                    }
+                )
+        self._schedule_save()
+
+    def _update_capabilities(
+        self,
+        device_id: str,
+        key: str,
+        spec: domains.DomainSpec,
+        entity_id: str,
+        attrs: Any,
+        temp_unit: str | None,
+    ) -> None:
+        """Publish what an entity accepts, only when it changed."""
+        entry = None
+        if self._control and spec.services and (not spec.sensitive or self._control_sensitive):
+            entry = mapper.capabilities_entry(spec, entity_id, attrs, temp_unit)
+        name = CONTROL_FRAGMENT_PREFIX + key
+        caps = self._caps.setdefault(device_id, {})
+        if entry is None:
+            caps.pop(key, None)
+            if name in self._current.get(device_id, {}):
+                self._set_fragment(device_id, name, None)
+        else:
+            caps[key] = entry
+            if self._current.get(device_id, {}).get(name) != entry:
+                self._set_fragment(device_id, name, entry)
+        self._sync_operations(device_id, spec)
+
+    def _sync_operations(self, device_id: str, spec: domains.DomainSpec) -> None:
+        """Declare the custom operation only while the device has something to control."""
+        if not spec.services and device_id not in self._caps:
+            return
+        want = bool(self._caps.get(device_id))
+        if self._ops_declared.get(device_id) != want:
+            self._ops_declared[device_id] = want
+            self._set_fragment(device_id, SUPPORTED_OPERATIONS, [OPERATION_FRAGMENT] if want else None)
+            if want:
+                self._set_fragment(device_id, AGENT_FRAGMENT, {})
+
+    def _prune_fragments(self) -> None:
+        """Remove fragments of entities that are no longer forwarded."""
+        tracked: dict[str, set[str]] = {}
+        for entity_id, device_id in self._entities.items():
+            tracked.setdefault(device_id, set()).add(mapper.entity_key(entity_id))
+        for device_id, keys in self._known.items():
+            if device_id not in self._selected:
+                continue  # handled by _check_removed_devices
+            for key in keys - tracked.get(device_id, set()):
+                self._set_fragment(device_id, STATE_FRAGMENT_PREFIX + key, None)
+                self._set_fragment(device_id, CONTROL_FRAGMENT_PREFIX + key, None)
+                self._caps.get(device_id, {}).pop(key, None)
+            keys.intersection_update(tracked.get(device_id, set()))
+            if self._ops_declared.get(device_id) and not self._caps.get(device_id):
+                self._ops_declared[device_id] = False
+                self._set_fragment(device_id, SUPPORTED_OPERATIONS, None)
+
+    # ----------------------------------------------- used by the operation handler
+
+    def managed_object_ids(self) -> set[str]:
+        return set(self._device_ids.values())
+
+    def device_for_managed_object(self, mo_id: str) -> str:
+        for device_id, known in self._device_ids.items():
+            if known == mo_id:
+                return device_id
+        raise domains.OperationError("The device is not forwarded by Home Assistant")
+
+    def capabilities_for_device(self, device_id: str) -> dict[str, dict[str, Any]]:
+        """Return entity ID -> control fragment of the device's controllable entities."""
+        return {c["entity_id"]: c for c in self._caps.get(device_id, {}).values()}
 
     def _throttled(self, entity_id: str, value: float) -> bool:
         now = time_mod.monotonic()
@@ -365,8 +591,8 @@ class Forwarder:
                 _LOGGER.error("Dropping %s that Cumulocity rejected: %s", item["kind"], err)
             self._messages.popleft()
 
-    async def _update_state(self, mo_id: str, entries: dict[str, Any]) -> None:
-        await self.client.update_managed_object(mo_id, {STATE_FRAGMENT: entries})
+    async def _update_fragments(self, mo_id: str, body: dict[str, Any]) -> None:
+        await self.client.update_managed_object(mo_id, body)
 
     async def _send_message(self, mo_id: str, item: dict[str, Any]) -> None:
         if item["kind"] == "event":
@@ -381,20 +607,27 @@ class Forwarder:
             entries = dict(self._fragments[device_id])  # snapshot, the live dict keeps changing
             if not entries:
                 continue
+            body = dict(entries)
+            first = device_id not in self._legacy_cleared
+            if first:
+                # Phase 1 kept all states in one shared fragment. Remove it.
+                body[LEGACY_STATE_FRAGMENT] = None
             try:
                 await self._with_device(
                     device_id,
-                    partial(self._update_state, entries=entries),
+                    partial(self._update_fragments, body=body),
                 )
             except (CumulocityAuthError, CumulocityConnectionError):
                 raise
             except CumulocityError as err:
                 _LOGGER.error("Dropping state update for device %s: %s", device_id, err)
-            # keep entries added while the request was in flight
+            if first:
+                self._legacy_cleared.add(device_id)
+            # keep entries changed while the request was in flight
             current = self._fragments[device_id]
-            for slug, entry in entries.items():
-                if current.get(slug) is entry:
-                    del current[slug]
+            for name, value in entries.items():
+                if current.get(name) is value:
+                    del current[name]
 
     async def _with_device(self, device_id: str, send: Any) -> Any:
         """Run send(mo_id). If the device vanished in Cumulocity, recreate it and retry once."""
@@ -409,6 +642,9 @@ class Forwarder:
 
     def _forget_device(self, device_id: str) -> None:
         if self._device_ids.pop(device_id, None) is not None:
+            # A recreated device has none of its fragments, so queue them all again.
+            self._fragments.setdefault(device_id, {}).update(self._current.get(device_id, {}))
+            self._legacy_cleared.add(device_id)
             _LOGGER.warning(
                 "Device %s no longer exists in Cumulocity, recreating it. "
                 "To stop forwarding it, remove the label or deselect the device in Home Assistant.",
@@ -441,9 +677,10 @@ class Forwarder:
         self._messages = deque(
             (i for i in self._messages if i["device_id"] in self._selected), maxlen=MAX_BUFFER
         )
-        for device_id in list(self._fragments):
-            if device_id not in self._selected:
-                del self._fragments[device_id]
+        for store in (self._fragments, self._current, self._known, self._caps, self._ops_declared):
+            for device_id in list(store):
+                if device_id not in self._selected:
+                    del store[device_id]
 
         for device_id in self._device_ids:
             issue_id = self._issue_id(self.entry.entry_id, device_id)
@@ -503,7 +740,7 @@ class Forwarder:
             "entities": [
                 e.entity_id
                 for e in er.async_entries_for_device(ent_reg, device_id)
-                if e.domain in FORWARDED_DOMAINS
+                if e.disabled_by is None
             ],
         }
         if device is not None:

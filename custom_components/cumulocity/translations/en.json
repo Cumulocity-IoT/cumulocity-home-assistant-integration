@@ -37,18 +37,24 @@
     "step": {
       "init": {
         "title": "Devices to forward",
-        "description": "Devices that carry the selected label, and devices picked below, have their sensors and binary sensors sent to Cumulocity. Labels on entities are ignored.",
+        "description": "Every entity of the devices that carry the selected label, and of the devices picked below, is sent to Cumulocity. Labels on entities are ignored.",
         "data": {
           "label": "Label",
           "devices": "Additional devices",
           "min_interval": "Minimum interval between measurements",
           "deadband": "Deadband for numeric values",
-          "alarms": "Raise alarms for safety binary sensors"
+          "alarms": "Raise alarms (safety binary sensors, jammed locks, triggered alarm panels)",
+          "control": "Allow control from Cumulocity",
+          "control_sensitive": "Allow control of locks and alarm panels",
+          "poll_interval": "Check for operations every"
         },
         "data_description": {
           "label": "Create a label such as cumulocity and assign it to devices. Changes apply immediately.",
           "min_interval": "Numeric values arriving faster than this are not sent as measurements. The latest value is still kept on the device.",
-          "deadband": "Skip measurements that differ from the last sent value by less than this. 0 disables it."
+          "deadband": "Skip measurements that differ from the last sent value by less than this. 0 disables it.",
+          "control": "Cumulocity operations are executed as Home Assistant service calls, limited to the services each entity supports.",
+          "control_sensitive": "Needs Allow control from Cumulocity. Lets Cumulocity lock, unlock, arm, and disarm.",
+          "poll_interval": "How often pending operations are fetched."
         }
       }
     }
@@ -72,6 +78,10 @@
           "delete_failed": "Cumulocity could not delete the device. Check the connection and try again."
         }
       }
+    },
+    "operations_permission": {
+      "title": "Cumulocity operations cannot be read",
+      "description": "The Cumulocity user is missing the device control roles, so operations cannot be executed. Add the device control read and admin roles to the user. Forwarding of data is not affected."
     }
   }
 }

@@ -22,6 +22,10 @@ class CumulocityNotFoundError(CumulocityError):
     """A referenced object, such as a device, does not exist (HTTP 404)."""
 
 
+class CumulocityPermissionError(CumulocityError):
+    """The user lacks a role for the request (HTTP 403)."""
+
+
 class CumulocityAuthError(CumulocityError):
     """Credentials were rejected."""
 
@@ -54,6 +58,7 @@ class CumulocityClient:
         content_type: str = JSON,
         params: dict[str, str] | None = None,
         allow_404: bool = False,
+        data: Any = None,
     ) -> dict[str, Any] | None:
         headers = {"Accept": JSON}
         if json is not None:
@@ -63,6 +68,7 @@ class CumulocityClient:
                 method,
                 f"{self._base_url}{path}",
                 json=json,
+                data=data,
                 headers=headers,
                 params=params,
                 auth=self._auth,
@@ -76,6 +82,8 @@ class CumulocityClient:
                     raise CumulocityNotFoundError(f"HTTP 404 from {path}")
                 if resp.status in (408, 429) or resp.status >= 500:
                     raise CumulocityConnectionError(f"HTTP {resp.status} from {path}")
+                if resp.status == 403:
+                    raise CumulocityPermissionError(f"HTTP 403 from {path}")
                 if resp.status >= 400:
                     body = (await resp.text())[:300]
                     raise CumulocityError(f"HTTP {resp.status} from {path}: {body}")
@@ -145,9 +153,25 @@ class CumulocityClient:
             content_type=MEASUREMENT_COLLECTION,
         )
 
-    async def create_event(self, event: dict[str, Any]) -> None:
-        """Create an event."""
-        await self._request("POST", "/event/events", json=event)
+    async def create_event(self, event: dict[str, Any]) -> str | None:
+        """Create an event and return its ID."""
+        data = await self._request("POST", "/event/events", json=event)
+        return (data or {}).get("id")
+
+    async def delete_event(self, event_id: str) -> None:
+        """Delete an event. A missing event counts as deleted."""
+        try:
+            await self._request("DELETE", f"/event/events/{event_id}")
+        except CumulocityNotFoundError:
+            pass
+
+    async def upload_event_binary(
+        self, event_id: str, content: bytes, content_type: str, filename: str
+    ) -> None:
+        """Attach a file to an event."""
+        form = aiohttp.FormData()
+        form.add_field("file", content, filename=filename, content_type=content_type)
+        await self._request("POST", f"/event/events/{event_id}/binaries", data=form)
 
     async def create_alarm(self, alarm: dict[str, Any]) -> None:
         """Raise an alarm. Cumulocity de-duplicates active alarms by source and type."""
@@ -161,3 +185,25 @@ class CumulocityClient:
             json={"status": "CLEARED"},
             params={"source": source_id, "type": alarm_type, "status": "ACTIVE"},
         )
+
+    async def list_operations(self, status: str, fragment_type: str) -> list[dict[str, Any]]:
+        """Return up to 100 operations with a status that carry a fragment."""
+        data = await self._request(
+            "GET",
+            "/devicecontrol/operations",
+            params={"status": status, "fragmentType": fragment_type, "pageSize": "100"},
+        )
+        return (data or {}).get("operations", [])
+
+    async def update_operation(
+        self,
+        operation_id: str,
+        status: str,
+        failure_reason: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        """Set the status of an operation, optionally with extra fragments."""
+        body: dict[str, Any] = {"status": status, **(extra or {})}
+        if failure_reason:
+            body["failureReason"] = failure_reason[:500]
+        await self._request("PUT", f"/devicecontrol/operations/{operation_id}", json=body)

@@ -1,6 +1,6 @@
 # Home Assistant and Cumulocity integration: plan and specification
 
-Status: v0.1, Phase 1 implemented.
+Status: v0.1 released (Phase 1). Phase 1.5 implemented on main, see [PHASE-1.5.md](PHASE-1.5.md), which supersedes the Phase 1 scope, 4.3 (state fragments), and the `sensor`/`binary_sensor` limit below.
 
 Implementation notes (deviations from the plan below):
 - Options (minimum interval, deadband, alarms) are global, not per device yet.
@@ -68,6 +68,8 @@ For each selected HA device, create a managed object on first sync, matched by e
 | `unavailable` / `unknown` | Availability | Maps to `c8y_Availability`, no measurement is sent. |
 
 ### 4.3 State fragments
+
+Superseded in Phase 1.5: Cumulocity replaces a whole top-level fragment on update, so the shared `c8y_HomeAssistantState` fragment described here lost the states of other entities on every update. Each entity now has its own root-level fragment `c8y_HomeAssistantState_<key>`, see PHASE-1.5.md section 3.2.
 
 In addition to measurements, events, and alarms, the latest state of every `sensor` (numeric and non-numeric) and every `binary_sensor` is written as a fragment on the device's managed object (`PUT /inventory/managedObjects/{id}`). For numeric sensors the fragment holds the latest value and unit, in addition to the measurement:
 

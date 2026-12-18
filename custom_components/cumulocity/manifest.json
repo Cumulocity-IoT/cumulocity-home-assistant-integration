@@ -1,6 +1,7 @@
 {
   "domain": "cumulocity",
   "name": "Cumulocity",
+  "after_dependencies": ["camera"],
   "categories": ["other_ecosystems"],
   "codeowners": ["@switschel"],
   "config_flow": true,
@@ -10,5 +11,5 @@
   "iot_class": "cloud_push",
   "issue_tracker": "https://github.com/switschel/cumulocity-home-assistant-integration/issues",
   "requirements": [],
-  "version": "0.1.0"
+  "version": "0.2.0"
 }
