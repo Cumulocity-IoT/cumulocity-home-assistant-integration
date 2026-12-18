@@ -6,10 +6,10 @@
   "codeowners": ["@switschel"],
   "config_flow": true,
   "dependencies": [],
-  "documentation": "https://github.com/switschel/cumulocity-home-assistant-integration",
+  "documentation": "https://github.com/Cumulocity-IoT/cumulocity-home-assistant-integration",
   "integration_type": "service",
   "iot_class": "cloud_push",
-  "issue_tracker": "https://github.com/switschel/cumulocity-home-assistant-integration/issues",
+  "issue_tracker": "https://github.com/Cumulocity-IoT/cumulocity-home-assistant-integration/issues",
   "requirements": [],
   "version": "0.2.0"
 }

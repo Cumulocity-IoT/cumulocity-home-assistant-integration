@@ -17,10 +17,10 @@ Phase 2 (bringing Cumulocity devices into Home Assistant) is planned.
 
 ### With HACS (custom repository)
 
-[![Open your Home Assistant instance and open this repository in HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=switschel&repository=cumulocity-home-assistant-integration&category=integration)
+[![Open your Home Assistant instance and open this repository in HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Cumulocity-IoT&repository=cumulocity-home-assistant-integration&category=integration)
 
 1. In Home Assistant, open **HACS** > **Custom repositories** (three-dot menu).
-2. Add `https://github.com/switschel/cumulocity-home-assistant-integration` with type **Integration**.
+2. Add `https://github.com/Cumulocity-IoT/cumulocity-home-assistant-integration` with type **Integration**.
 3. Search for **Cumulocity** in HACS, download it, and restart Home Assistant.
 4. Add the **Cumulocity** integration under Settings > Devices & services.
 
