@@ -2,6 +2,12 @@
 
 A marketplace provided integration to connect any of your HA devices to Cumulocity.
 
+## Architecture
+
+![Architecture: devices and protocols connect to Home Assistant, which connects to Cumulocity over HTTPS](docs/images/architecture.svg)
+
+The integration is a cloud-to-cloud link. Home Assistant handles the local protocols (Zigbee, Z-Wave, Matter, Thread, Bluetooth, MQTT and more), and the integration connects it to your Cumulocity tenant over outbound HTTPS. This works beyond protocols. Complex devices such as heat pumps, solar inverters, home batteries and EV chargers are covered through their native Home Assistant integrations. Any device Home Assistant can connect becomes a Cumulocity device that you can monitor and control, with no extra gateway or open port.
+
 ## Status
 Early development, not yet published to HACS. Phase 1 (Home Assistant to Cumulocity, read-only) is released as 0.1.0. Phase 1.5 (all entities, and control from Cumulocity) is implemented on `main` and not yet released. See [docs/SPECIFICATION.md](docs/SPECIFICATION.md) and [docs/PHASE-1.5.md](docs/PHASE-1.5.md).
 
