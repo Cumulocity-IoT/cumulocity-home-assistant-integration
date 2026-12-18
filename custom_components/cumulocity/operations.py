@@ -27,6 +27,8 @@ from .const import (
     MAX_SNAPSHOT_BYTES,
     OPERATION_FRAGMENT,
     OPERATION_MAX_AGE,
+    PARAMETER_MARKER_PREFIX,
+    PARAMETER_UPDATE,
     RESULT_FRAGMENT,
     SERVICE_TIMEOUT,
 )
@@ -75,9 +77,12 @@ class OperationHandler:
         mo_ids = self.forwarder.managed_object_ids()
         if not mo_ids:
             return []
-        ops = await self.client.list_operations(status, OPERATION_FRAGMENT)
-        ops = [op for op in ops if str(op.get("deviceId")) in mo_ids]
-        return sorted(ops, key=lambda op: op.get("creationTime") or "")
+        found: dict[str, dict[str, Any]] = {}
+        for fragment in (OPERATION_FRAGMENT, PARAMETER_UPDATE):
+            for op in await self.client.list_operations(status, fragment):
+                if str(op.get("deviceId")) in mo_ids:
+                    found[str(op["id"])] = op
+        return sorted(found.values(), key=lambda op: op.get("creationTime") or "")
 
     async def async_poll(self, first: bool = False) -> None:
         """Execute pending operations. On the first poll, fail interrupted ones."""
@@ -142,6 +147,13 @@ class OperationHandler:
             raise
         return event_id
 
+    def _parameter_calls(self, op: dict[str, Any], ha_device: str) -> list[tuple[str, str, dict[str, Any]]]:
+        """Return the service calls of a c8y_ParameterUpdate operation."""
+        names = [k[len(PARAMETER_MARKER_PREFIX):] for k in op if k.startswith(PARAMETER_MARKER_PREFIX)]
+        if len(names) != 1 or names[0] not in op:
+            raise OperationError("The operation must update exactly one parameter")
+        return self.forwarder.parameter_service_calls(ha_device, names[0], op[names[0]])
+
     async def _execute(self, op: dict[str, Any]) -> None:
         op_id = op["id"]
         created = dt_util.parse_datetime(op.get("creationTime") or "")
@@ -152,20 +164,27 @@ class OperationHandler:
         await self._finish(op, "EXECUTING")
         try:
             ha_device = self.forwarder.device_for_managed_object(str(op["deviceId"]))
-            capabilities = self.forwarder.capabilities_for_device(ha_device)
-            domain, service, data = validate_service_call(op.get(OPERATION_FRAGMENT), capabilities)
-            _LOGGER.info("Operation %s: calling %s.%s on %s", op_id, domain, service, data["entity_id"])
-            extra = None
-            if (domain, service) in LOCAL_SERVICES:
-                event_id = await asyncio.wait_for(
-                    self._snapshot(op, data["entity_id"]), SERVICE_TIMEOUT
-                )
-                extra = {RESULT_FRAGMENT: {"event_id": event_id}}
+            if OPERATION_FRAGMENT not in op and PARAMETER_UPDATE in op:
+                calls = self._parameter_calls(op, ha_device)
             else:
-                await asyncio.wait_for(
-                    self.hass.services.async_call(domain, service, data, blocking=True),
-                    SERVICE_TIMEOUT,
-                )
+                capabilities = self.forwarder.capabilities_for_device(ha_device)
+                calls = [validate_service_call(op.get(OPERATION_FRAGMENT), capabilities)]
+            extra = None
+            for domain, service, data in calls:
+                _LOGGER.info("Operation %s: calling %s.%s on %s", op_id, domain, service, data["entity_id"])
+                if (domain, service) in LOCAL_SERVICES:
+                    event_id = await asyncio.wait_for(
+                        self._snapshot(op, data["entity_id"]), SERVICE_TIMEOUT
+                    )
+                    extra = {RESULT_FRAGMENT: {"event_id": event_id}}
+                else:
+                    await asyncio.wait_for(
+                        self.hass.services.async_call(domain, service, data, blocking=True),
+                        SERVICE_TIMEOUT,
+                    )
+            if calls and PARAMETER_UPDATE in op:
+                # The new state reaches the Parameters tab through normal forwarding.
+                self.hass.async_create_task(self.forwarder.async_flush())
         except OperationError as err:
             await self._finish(op, "FAILED", str(err))
         except TimeoutError:

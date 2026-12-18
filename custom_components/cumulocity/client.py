@@ -8,6 +8,8 @@ from urllib.parse import quote
 
 import aiohttp
 
+from .const import PARAMETER_CONTEXTS
+
 _LOGGER = logging.getLogger(__name__)
 
 MEASUREMENT_COLLECTION = "application/vnd.com.nsn.cumulocity.measurementcollection+json"
@@ -207,3 +209,50 @@ class CumulocityClient:
         if failure_reason:
             body["failureReason"] = failure_reason[:500]
         await self._request("PUT", f"/devicecontrol/operations/{operation_id}", json=body)
+
+    # Digital Twin Manager: Properties Library. Needs the dtm microservice.
+
+    async def list_property_definitions(self, prefix: str) -> dict[str, Any]:
+        """Return identifier -> jsonSchema of the definitions whose identifier has a prefix."""
+        found: dict[str, Any] = {}
+        page = 1
+        while True:
+            data = await self._request(
+                "GET",
+                "/service/dtm/definitions/properties",
+                params={"pageSize": "500", "currentPage": str(page)},
+            )
+            for item in (data or {}).get("definitions", []):
+                identifier = item.get("identifier", "")
+                if identifier.startswith(prefix):
+                    found[identifier] = item.get("jsonSchema")
+            pages = ((data or {}).get("statistics") or {}).get("totalPages") or 1
+            if page >= pages:
+                return found
+            page += 1
+
+    async def save_property_definition(
+        self, identifier: str, schema: dict[str, Any], exists: bool
+    ) -> None:
+        """Create a definition, or replace it if it exists. Editable parameters need 'operation'."""
+        body = {"identifier": identifier, "contexts": PARAMETER_CONTEXTS, "jsonSchema": schema}
+        if exists:
+            await self._request(
+                "PUT",
+                f"/service/dtm/definitions/properties/{quote(identifier, safe='')}",
+                json=body,
+                params={"contexts": ",".join(PARAMETER_CONTEXTS)},
+            )
+        else:
+            await self._request("POST", "/service/dtm/definitions/properties", json=body)
+
+    async def delete_property_definition(self, identifier: str) -> None:
+        """Delete a definition (needs all its contexts). A missing one counts as deleted."""
+        try:
+            await self._request(
+                "DELETE",
+                f"/service/dtm/definitions/properties/{quote(identifier, safe='')}",
+                params={"contexts": ",".join(PARAMETER_CONTEXTS)},
+            )
+        except CumulocityNotFoundError:
+            pass

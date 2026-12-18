@@ -26,6 +26,7 @@ from .const import (
     CONF_DEVICES,
     CONF_LABEL,
     CONF_MIN_INTERVAL,
+    CONF_PARAMETERS,
     CONF_POLL_INTERVAL,
     CONF_TENANT,
     DEFAULT_ALARMS,
@@ -33,6 +34,7 @@ from .const import (
     DEFAULT_CONTROL_SENSITIVE,
     DEFAULT_DEADBAND,
     DEFAULT_MIN_INTERVAL,
+    DEFAULT_PARAMETERS,
     DEFAULT_POLL_INTERVAL,
     DOMAIN,
 )
@@ -181,6 +183,9 @@ class CumulocityOptionsFlow(OptionsFlow):
                     ): bool,
                     vol.Required(
                         CONF_CONTROL, default=opts.get(CONF_CONTROL, DEFAULT_CONTROL)
+                    ): bool,
+                    vol.Required(
+                        CONF_PARAMETERS, default=opts.get(CONF_PARAMETERS, DEFAULT_PARAMETERS)
                     ): bool,
                     vol.Required(
                         CONF_CONTROL_SENSITIVE,

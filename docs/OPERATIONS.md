@@ -277,7 +277,48 @@ c8y events downloadBinary --id <event_id> --outputFileRaw ./snapshot.jpg
 
 Images over 10 MB are rejected. There is no live stream.
 
-## 5. Troubleshooting
+## 5. Parameters tab
+
+With **Show controls as device parameters** on (default), each entity with settable values is also a parameter on the device's **Parameters** tab. The parameter is an object under the fragment `ha_<key>` (same key as above), for example:
+
+```json
+"ha_light_kitchen": {"power": true, "brightness": 30, "color_temp_kelvin": 2700}
+```
+
+| Entity | Fields |
+|---|---|
+| switch, input_boolean, siren | `power` |
+| light | `power`, `brightness` (0 to 100), `color_temp_kelvin` |
+| climate | `target_temperature`, `hvac_mode`, `preset_mode`, `fan_mode` |
+| water_heater | `target_temperature`, `operation_mode` |
+| cover, valve | `position` |
+| fan | `power`, `percentage`, `preset_mode` |
+| humidifier | `power`, `humidity`, `mode` |
+| number, input_number | `value` |
+| select, input_select | `option` |
+| media_player | `power`, `volume_level`, `source` |
+
+Only fields the entity supports are present. Locks, alarm panels, buttons, scenes, scripts, vacuums and cameras are not parameters.
+
+Editing a parameter in the UI (or sending the operation yourself) creates:
+
+```json
+{
+  "deviceId": "12345",
+  "description": "Update parameter 'Kitchen light'",
+  "c8y_ParameterUpdate": {},
+  "c8y_ParameterUpdate_ha_light_kitchen": {},
+  "ha_light_kitchen": {"power": true, "brightness": 20}
+}
+```
+
+- One parameter per operation, with the whole object. Only fields that differ from the live state are applied, each through the same checks as a service call (ranges and lists come from the property definition and the control fragment).
+- Switching `power` off ignores the other changed fields. Changing other fields of an entity that is off fails with a reason.
+- The integration reports the new values with an event of type `c8y_ParameterUpdate` when the entity state changes, and Cumulocity copies them onto the device. The value shown is therefore what Home Assistant reports, not what was requested. The platform keeps the value of the event with the newest time.
+- The integration creates and updates one property definition per parameter (`ha_<key>`, contexts `asset`, `event`, `operation`) in the Properties Library. It deletes only definitions it created, when the entity is gone.
+- The Cumulocity user needs permission to create property definitions, and the tenant needs the `dtm` and `device-parameter` microservices. If Cumulocity refuses, Home Assistant shows a repair, parameters are not used, and operations still work.
+
+## 6. Troubleshooting
 
 | Symptom | What to check |
 |---|---|
@@ -285,6 +326,7 @@ Images over 10 MB are rejected. There is no live stream.
 | The operation stays `PENDING` | Home Assistant is offline, the integration is not loaded, control is switched off, or the Cumulocity user lacks the device control roles (look for a repair in Home Assistant) |
 | The operation fails right away with a reason | See the failure reasons above |
 | The operation is `SUCCESSFUL` but nothing happens | The Home Assistant service ran but the device did not react. Check the entity in Home Assistant itself |
+| The Parameters tab is empty or a repair says device parameters cannot be created | The `dtm` and `device-parameter` microservices must be subscribed and the user must be allowed to create property definitions. Reload the integration after fixing it |
 | The entity has no control fragment | Control is off, the entity is a lock or alarm panel without the separate option, or the entity has no services (for example a sensor) |
 
 Set the log level to see each executed operation (`custom_components.cumulocity: debug`, then check Settings > System > Logs).

@@ -46,7 +46,8 @@
           "alarms": "Raise alarms (safety binary sensors, jammed locks, triggered alarm panels)",
           "control": "Allow control from Cumulocity",
           "control_sensitive": "Allow control of locks and alarm panels",
-          "poll_interval": "Check for operations every"
+          "poll_interval": "Check for operations every",
+          "parameters": "Show controls as device parameters"
         },
         "data_description": {
           "label": "Create a label such as cumulocity and assign it to devices. Changes apply immediately.",
@@ -54,7 +55,8 @@
           "deadband": "Skip measurements that differ from the last sent value by less than this. 0 disables it.",
           "control": "Cumulocity operations are executed as Home Assistant service calls, limited to the services each entity supports.",
           "control_sensitive": "Needs Allow control from Cumulocity. Lets Cumulocity lock, unlock, arm, and disarm.",
-          "poll_interval": "How often pending operations are fetched."
+          "poll_interval": "How often pending operations are fetched.",
+          "parameters": "Needs Allow control from Cumulocity. Controls appear on the Parameters tab of the device and can be edited there. Needs the Digital Twin Manager (dtm) and device-parameter microservices."
         }
       }
     }
@@ -82,6 +84,10 @@
     "operations_permission": {
       "title": "Cumulocity operations cannot be read",
       "description": "The Cumulocity user is missing the device control roles, so operations cannot be executed. Add the device control read and admin roles to the user. Forwarding of data is not affected."
+    },
+    "parameters_unavailable": {
+      "title": "Device parameters cannot be created in Cumulocity",
+      "description": "Cumulocity refused to create property definitions, or the Digital Twin Manager (dtm) or device-parameter microservice is not available. Controls are not shown on the Parameters tab. Operations still work. Subscribe the microservices and give the Cumulocity user the Digital Twin Manager admin role, or turn off Show controls as device parameters."
     }
   }
 }

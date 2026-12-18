@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time as time_mod
 from collections import deque
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import partial
 from typing import Any
 
@@ -32,6 +32,7 @@ from .client import (
     CumulocityConnectionError,
     CumulocityError,
     CumulocityNotFoundError,
+    CumulocityPermissionError,
 )
 from .const import (
     AGENT_FRAGMENT,
@@ -42,6 +43,7 @@ from .const import (
     CONF_DEVICES,
     CONF_LABEL,
     CONF_MIN_INTERVAL,
+    CONF_PARAMETERS,
     CONF_POLL_INTERVAL,
     CONTROL_FRAGMENT_PREFIX,
     DEFAULT_ALARMS,
@@ -49,6 +51,7 @@ from .const import (
     DEFAULT_CONTROL_SENSITIVE,
     DEFAULT_DEADBAND,
     DEFAULT_MIN_INTERVAL,
+    DEFAULT_PARAMETERS,
     DEFAULT_POLL_INTERVAL,
     DEVICE_TYPE,
     DOMAIN,
@@ -59,6 +62,8 @@ from .const import (
     MAX_BUFFER,
     MEASUREMENT_BATCH_SIZE,
     OPERATION_FRAGMENT,
+    PARAMETER_PREFIX,
+    PARAMETER_UPDATE,
     SAVE_DELAY,
     SENSOR_DOMAINS,
     STATE_FRAGMENT_PREFIX,
@@ -68,6 +73,8 @@ from .const import (
 from .operations import OperationHandler
 
 _LOGGER = logging.getLogger(__name__)
+
+PARAMETERS_ISSUE = "parameters_unavailable"
 
 
 class Forwarder:
@@ -100,7 +107,16 @@ class Forwarder:
         self._legacy_cleared: set[str] = set()
         # device -> entity key -> control fragment, used to validate operations
         self._caps: dict[str, dict[str, dict[str, Any]]] = {}
-        self._ops_declared: dict[str, bool] = {}
+        self._ops_declared: dict[str, tuple[str, ...]] = {}
+        # Device parameters: device -> parameter name -> {"key", "entity_id"}.
+        self._params: dict[str, dict[str, dict[str, str]]] = {}
+        self._param_current: dict[str, dict[str, Any]] = {}  # latest object per parameter
+        self._param_sent: dict[str, dict[str, Any]] = {}  # what the platform has been told
+        self._param_defs: dict[str, dict[str, Any]] = {}  # identifier -> wanted schema
+        self._defs_known: dict[str, Any] | None = None  # identifier -> schema in the tenant
+        self._defs_owned: set[str] = set()  # definitions this entry created, may delete them
+        self._defs_dropped: set[str] = set()  # definitions of entities that are gone
+        self._params_blocked = False
         self._operations: OperationHandler | None = None
         self._last_sent: dict[str, tuple[float, float]] = {}
         self._unsubs: list[CALLBACK_TYPE] = []
@@ -135,6 +151,14 @@ class Forwarder:
         return bool(self._opts.get(CONF_CONTROL_SENSITIVE, DEFAULT_CONTROL_SENSITIVE))
 
     @property
+    def _parameters(self) -> bool:
+        return (
+            bool(self._opts.get(CONF_PARAMETERS, DEFAULT_PARAMETERS))
+            and self._control
+            and not self._params_blocked
+        )
+
+    @property
     def _poll_interval(self) -> float:
         return max(1.0, float(self._opts.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL)))
 
@@ -148,6 +172,7 @@ class Forwarder:
         self._device_names = dict(stored.get("names", {}))
         self._measurements.extend(stored.get("measurements", []))
         self._messages.extend(stored.get("messages", []))
+        self._defs_owned = set(stored.get("definitions", []))
 
         self._resolve_entities()
         self._check_removed_devices()
@@ -210,6 +235,7 @@ class Forwarder:
         if self._operations is not None:
             self._operations.async_stop()
             self._operations = None
+        ir.async_delete_issue(self.hass, DOMAIN, PARAMETERS_ISSUE)
         if self._state_unsub is not None:
             self._state_unsub()
             self._state_unsub = None
@@ -222,6 +248,7 @@ class Forwarder:
             "names": self._device_names,
             "measurements": list(self._measurements),
             "messages": list(self._messages),
+            "definitions": sorted(self._defs_owned),
         }
 
     @callback
@@ -370,7 +397,8 @@ class Forwarder:
         if state.state in mapper.UNAVAILABLE_STATES:
             self._sync_operations(device_id, spec)
             return  # keep the last known capabilities
-        self._update_capabilities(device_id, key, spec, entity_id, attrs, temp_unit)
+        self._update_capabilities(device_id, key, spec, entity_id, attrs, temp_unit, name)
+        self._update_parameter(device_id, key, spec, state)
 
         fresh = initial or old_state is None
         old_attrs = {} if fresh else old_state.attributes
@@ -455,6 +483,7 @@ class Forwarder:
         entity_id: str,
         attrs: Any,
         temp_unit: str | None,
+        title: str,
     ) -> None:
         """Publish what an entity accepts, only when it changed."""
         entry = None
@@ -470,17 +499,62 @@ class Forwarder:
             caps[key] = entry
             if self._current.get(device_id, {}).get(name) != entry:
                 self._set_fragment(device_id, name, entry)
+        self._register_parameter(device_id, key, spec, entry, title)
         self._sync_operations(device_id, spec)
 
+    def _register_parameter(
+        self, device_id: str, key: str, spec: domains.DomainSpec, entry: dict[str, Any] | None, title: str
+    ) -> None:
+        """Keep the parameter definition of an entity up to date, or drop it."""
+        name = PARAMETER_PREFIX + key
+        params = self._params.setdefault(device_id, {})
+        schema = domains.parameter_schema(spec, entry, title) if entry and self._parameters else None
+        if schema is None:
+            self._drop_parameter(device_id, name)
+            return
+        params[name] = {"key": key, "entity_id": entry["entity_id"]}
+        self._param_defs[name] = schema
+        self._defs_dropped.discard(name)
+
+    def _drop_parameter(self, device_id: str, name: str) -> None:
+        if self._params.get(device_id, {}).pop(name, None) is not None:
+            self._set_fragment(device_id, name, None)  # remove the value from the device
+        self._param_current.get(device_id, {}).pop(name, None)
+        self._param_sent.get(device_id, {}).pop(name, None)
+        if self._param_defs.pop(name, None) is not None:
+            self._defs_dropped.add(name)
+
+    def _update_parameter(
+        self, device_id: str, key: str, spec: domains.DomainSpec, state: State
+    ) -> None:
+        """Queue the parameter object of an entity if it changed (sent with the next flush)."""
+        name = PARAMETER_PREFIX + key
+        caps = self._caps.get(device_id, {}).get(key)
+        if name not in self._params.get(device_id, {}) or caps is None:
+            return
+        value = domains.parameter_value(spec, caps, state.state, state.attributes)
+        if value is None:
+            self._param_current.get(device_id, {}).pop(name, None)
+        else:
+            self._param_current.setdefault(device_id, {})[name] = value
+
     def _sync_operations(self, device_id: str, spec: domains.DomainSpec) -> None:
-        """Declare the custom operation only while the device has something to control."""
+        """Declare the operations only while the device has something to control."""
         if not spec.services and device_id not in self._caps:
             return
-        want = bool(self._caps.get(device_id))
+        self._declare_operations(device_id)
+
+    def _declare_operations(self, device_id: str) -> None:
+        ops: list[str] = []
+        if self._caps.get(device_id):
+            ops.append(OPERATION_FRAGMENT)
+        if self._params.get(device_id):
+            ops.append(PARAMETER_UPDATE)
+        want = tuple(ops)
         if self._ops_declared.get(device_id) != want:
             self._ops_declared[device_id] = want
-            self._set_fragment(device_id, SUPPORTED_OPERATIONS, [OPERATION_FRAGMENT] if want else None)
-            if want:
+            self._set_fragment(device_id, SUPPORTED_OPERATIONS, ops or None)
+            if ops:
                 self._set_fragment(device_id, AGENT_FRAGMENT, {})
 
     def _prune_fragments(self) -> None:
@@ -495,10 +569,10 @@ class Forwarder:
                 self._set_fragment(device_id, STATE_FRAGMENT_PREFIX + key, None)
                 self._set_fragment(device_id, CONTROL_FRAGMENT_PREFIX + key, None)
                 self._caps.get(device_id, {}).pop(key, None)
+                self._drop_parameter(device_id, PARAMETER_PREFIX + key)
             keys.intersection_update(tracked.get(device_id, set()))
-            if self._ops_declared.get(device_id) and not self._caps.get(device_id):
-                self._ops_declared[device_id] = False
-                self._set_fragment(device_id, SUPPORTED_OPERATIONS, None)
+            if self._ops_declared.get(device_id):
+                self._declare_operations(device_id)
 
     # ----------------------------------------------- used by the operation handler
 
@@ -514,6 +588,23 @@ class Forwarder:
     def capabilities_for_device(self, device_id: str) -> dict[str, dict[str, Any]]:
         """Return entity ID -> control fragment of the device's controllable entities."""
         return {c["entity_id"]: c for c in self._caps.get(device_id, {}).values()}
+
+    def parameter_service_calls(
+        self, device_id: str, name: str, value: Any
+    ) -> list[tuple[str, str, dict[str, Any]]]:
+        """Translate a parameter update of a device into validated service calls."""
+        info = self._params.get(device_id, {}).get(name)
+        caps = self._caps.get(device_id, {}).get(info["key"]) if info else None
+        if info is None or caps is None:
+            raise domains.OperationError(f"{name} is not a parameter of this device")
+        entity_id = info["entity_id"]
+        state = self.hass.states.get(entity_id)
+        if state is None or state.state in mapper.UNAVAILABLE_STATES:
+            raise domains.OperationError(f"{entity_id} is not available")
+        current = domains.parameter_value(
+            domains.spec_for(entity_id.split(".", 1)[0]), caps, state.state, state.attributes
+        ) or {}
+        return domains.parameter_to_service_calls(entity_id, value, current, caps)
 
     def _throttled(self, entity_id: str, value: float) -> bool:
         now = time_mod.monotonic()
@@ -542,6 +633,7 @@ class Forwarder:
                 await self._flush_measurements()
                 await self._flush_messages()
                 await self._flush_fragments()
+                await self._flush_parameters()
                 self.last_error = None
             except CumulocityAuthError as err:
                 self.last_error = str(err)
@@ -629,6 +721,74 @@ class Forwarder:
                 if current.get(name) is value:
                     del current[name]
 
+    async def _sync_definitions(self) -> None:
+        """Create, update and delete property definitions so the Parameters tab can edit them."""
+        if self._defs_known is None:
+            self._defs_known = await self.client.list_property_definitions(PARAMETER_PREFIX)
+        known = self._defs_known
+        for identifier, schema in list(self._param_defs.items()):
+            if known.get(identifier) == schema:
+                continue
+            try:
+                await self.client.save_property_definition(identifier, schema, identifier in known)
+            except (CumulocityAuthError, CumulocityConnectionError, CumulocityPermissionError):
+                raise
+            except CumulocityNotFoundError:
+                raise  # the dtm microservice is not available
+            except CumulocityError as err:
+                _LOGGER.error("Cumulocity rejected the parameter definition %s: %s", identifier, err)
+            known[identifier] = schema
+            self._defs_owned.add(identifier)
+        # Only definitions of entities that are gone, not of entities that are just unavailable.
+        for identifier in sorted(self._defs_dropped & self._defs_owned):
+            await self.client.delete_property_definition(identifier)
+            known.pop(identifier, None)
+            self._defs_owned.discard(identifier)
+        self._defs_dropped.clear()
+
+    def _block_parameters(self, err: Exception) -> None:
+        """Stop using device parameters (no permission or no dtm) and tell the user."""
+        _LOGGER.warning("Device parameters are not available, controls stay on operations only: %s", err)
+        self._params_blocked = True
+        ir.async_create_issue(
+            self.hass, DOMAIN, PARAMETERS_ISSUE, is_fixable=False,
+            severity=ir.IssueSeverity.WARNING, translation_key=PARAMETERS_ISSUE,
+        )
+        for device_id in list(self._params):
+            for name in list(self._params[device_id]):
+                self._drop_parameter(device_id, name)
+            self._declare_operations(device_id)
+
+    async def _flush_parameters(self) -> None:
+        """Define the parameters, then report changed values with one event per device."""
+        if not (self._parameters and (self._param_defs or self._defs_dropped)):
+            return
+        try:
+            await self._sync_definitions()
+        except (CumulocityPermissionError, CumulocityNotFoundError) as err:
+            self._block_parameters(err)
+            return
+        ir.async_delete_issue(self.hass, DOMAIN, PARAMETERS_ISSUE)
+        for device_id in list(self._param_current):
+            current = self._param_current[device_id]
+            sent = self._param_sent.setdefault(device_id, {})
+            todo = {n: v for n, v in current.items() if sent.get(n) != v}
+            if not todo:
+                continue
+            # The platform keeps the value of the newest event time, so use the real time.
+            now = datetime.now().astimezone().isoformat(timespec="milliseconds")
+            event = mapper.build_parameter_event(todo, now)
+            try:
+                await self._with_device(device_id, partial(self._send_parameter_event, event=event))
+            except (CumulocityAuthError, CumulocityConnectionError):
+                raise
+            except CumulocityError as err:
+                _LOGGER.error("Dropping parameter update for device %s: %s", device_id, err)
+            sent.update(todo)
+
+    async def _send_parameter_event(self, mo_id: str, event: dict[str, Any]) -> None:
+        await self.client.create_event({"source": {"id": mo_id}, **event})
+
     async def _with_device(self, device_id: str, send: Any) -> Any:
         """Run send(mo_id). If the device vanished in Cumulocity, recreate it and retry once."""
         for attempt in (1, 2):
@@ -644,6 +804,7 @@ class Forwarder:
         if self._device_ids.pop(device_id, None) is not None:
             # A recreated device has none of its fragments, so queue them all again.
             self._fragments.setdefault(device_id, {}).update(self._current.get(device_id, {}))
+            self._param_sent.pop(device_id, None)
             self._legacy_cleared.add(device_id)
             _LOGGER.warning(
                 "Device %s no longer exists in Cumulocity, recreating it. "
@@ -677,7 +838,15 @@ class Forwarder:
         self._messages = deque(
             (i for i in self._messages if i["device_id"] in self._selected), maxlen=MAX_BUFFER
         )
-        for store in (self._fragments, self._current, self._known, self._caps, self._ops_declared):
+        for device_id in list(self._params):
+            if device_id not in self._selected:
+                for name in self._params[device_id]:
+                    if self._param_defs.pop(name, None) is not None:
+                        self._defs_dropped.add(name)
+        for store in (
+            self._fragments, self._current, self._known, self._caps, self._ops_declared,
+            self._params, self._param_current, self._param_sent,
+        ):
             for device_id in list(store):
                 if device_id not in self._selected:
                     del store[device_id]

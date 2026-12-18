@@ -305,15 +305,21 @@ def derived_capabilities(domain: str, attrs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _bounds(param: Param, caps: dict[str, Any]) -> tuple[float | None, float | None]:
+    """Return the effective (minimum, maximum) of a numeric parameter."""
+    lows = [v for v in (param.min, caps.get(param.min_attr) if param.min_attr else None) if v is not None]
+    highs = [v for v in (param.max, caps.get(param.max_attr) if param.max_attr else None) if v is not None]
+    return (max(lows) if lows else None, min(highs) if highs else None)
+
+
 def _number(name: str, value: Any, param: Param, caps: dict[str, Any]) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or math.isnan(value):
         raise OperationError(f"{name} must be a number")
-    lows = [v for v in (param.min, caps.get(param.min_attr) if param.min_attr else None) if v is not None]
-    highs = [v for v in (param.max, caps.get(param.max_attr) if param.max_attr else None) if v is not None]
-    if lows and value < max(lows) or highs and value > min(highs):
+    low, high = _bounds(param, caps)
+    if low is not None and value < low or high is not None and value > high:
         raise OperationError(
             f"{name} {value} is outside the allowed range "
-            f"{max(lows) if lows else '-'} to {min(highs) if highs else '-'}"
+            f"{low if low is not None else '-'} to {high if high is not None else '-'}"
         )
     return value
 
@@ -380,3 +386,208 @@ def validate_service_call(
         raise OperationError(f"{service} needs at least one parameter")
     checked = {n: _check_param(n, v, svc.params[n], caps) for n, v in data.items()}
     return domain, service, {"entity_id": entity_id, **checked}
+
+
+# ------------------------------------------------------------ device parameters
+#
+# A controllable entity is exposed as one object parameter on the Parameters tab,
+# for example {"power": true, "brightness": 30}. Every field maps to a service
+# parameter in the table above, so ranges and options are validated in one place.
+
+POWER = "@power"  # source: the entity is on (not off)
+STATE = "@state"  # source: the main state as text
+NUMBER_STATE = "@number"  # source: the main state as number
+JSON_SCHEMA = "http://json-schema.org/draft-07/schema#"
+
+
+@dataclass(frozen=True)
+class ParamField:
+    """One field of the parameter object of an entity."""
+
+    name: str
+    service: str  # service that applies a change (turn_on / turn_off for power)
+    arg: str | None  # key in the service data, None for power
+    source: str  # attribute name, or POWER / STATE / NUMBER_STATE
+    kind: str = "number"  # bool | number | int | string
+    scale: float = 1.0  # attribute value * scale = parameter value
+
+
+def _f(name: str, service: str, arg: str, source: str, kind: str = "number", scale: float = 1.0) -> ParamField:
+    return ParamField(name, service, arg, source, kind, scale)
+
+
+_POWER = ParamField("power", "turn_on", None, POWER, "bool")
+
+_PARAMS: dict[str, tuple[ParamField, ...]] = {
+    "switch": (_POWER,),
+    "input_boolean": (_POWER,),
+    "siren": (_POWER,),
+    "light": (
+        _POWER,
+        _f("brightness", "turn_on", "brightness_pct", "brightness", "int", 100 / 255),
+        _f("color_temp_kelvin", "turn_on", "color_temp_kelvin", "color_temp_kelvin", "int"),
+    ),
+    "climate": (
+        _f("target_temperature", "set_temperature", "temperature", "temperature"),
+        _f("hvac_mode", "set_hvac_mode", "hvac_mode", STATE, "string"),
+        _f("preset_mode", "set_preset_mode", "preset_mode", "preset_mode", "string"),
+        _f("fan_mode", "set_fan_mode", "fan_mode", "fan_mode", "string"),
+    ),
+    "water_heater": (
+        _f("target_temperature", "set_temperature", "temperature", "temperature"),
+        _f("operation_mode", "set_operation_mode", "operation_mode", STATE, "string"),
+    ),
+    "cover": (_f("position", "set_cover_position", "position", "current_position", "int"),),
+    "valve": (_f("position", "set_valve_position", "position", "current_position", "int"),),
+    "fan": (
+        _POWER,
+        _f("percentage", "set_percentage", "percentage", "percentage", "int"),
+        _f("preset_mode", "set_preset_mode", "preset_mode", "preset_mode", "string"),
+    ),
+    "humidifier": (
+        _POWER,
+        _f("humidity", "set_humidity", "humidity", "humidity"),
+        _f("mode", "set_mode", "mode", "mode", "string"),
+    ),
+    "number": (_f("value", "set_value", "value", NUMBER_STATE),),
+    "input_number": (_f("value", "set_value", "value", NUMBER_STATE),),
+    "select": (_f("option", "select_option", "option", STATE, "string"),),
+    "input_select": (_f("option", "select_option", "option", STATE, "string"),),
+    "media_player": (
+        _POWER,
+        _f("volume_level", "volume_set", "volume_level", "volume_level"),
+        _f("source", "select_source", "source", "source", "string"),
+    ),
+}
+
+
+def parameter_fields(spec: DomainSpec, caps: dict[str, Any]) -> list[ParamField]:
+    """Fields an entity offers as parameter, from its published capabilities."""
+    services = set(caps.get("services", []))
+    result = []
+    for f in _PARAMS.get(spec.domain, ()):
+        if f.source == POWER:
+            if not {"turn_on", "turn_off"} <= services:
+                continue
+        elif f.service not in services:
+            continue
+        else:
+            svc = next((s for s in spec.services if s.name == f.service), None)
+            param = svc.params.get(f.arg) if svc and f.arg else None
+            if param is not None and param.needs and not caps.get(param.needs):
+                continue
+        result.append(f)
+    return result
+
+
+def _field_value(f: ParamField, state: str, attrs: Any) -> Any:
+    if f.source == POWER:
+        return state not in ("off", "unavailable", "unknown")
+    if f.source == STATE:
+        return None if state in ("unavailable", "unknown") else state
+    raw = state if f.source == NUMBER_STATE else attrs.get(f.source)
+    if f.kind == "string":
+        return raw if isinstance(raw, str) and raw else None
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        number = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(number) or math.isinf(number):
+        return None
+    number *= f.scale
+    return round(number) if f.kind == "int" else round(number, 2)
+
+
+def parameter_value(spec: DomainSpec, caps: dict[str, Any], state: str, attrs: Any) -> dict[str, Any] | None:
+    """Return the parameter object of an entity, or None if it has no parameter."""
+    fields = parameter_fields(spec, caps)
+    if not fields:
+        return None
+    value = {}
+    for f in fields:
+        v = _field_value(f, state, attrs)
+        if v is not None:
+            value[f.name] = v
+    return value or None
+
+
+def parameter_schema(spec: DomainSpec, caps: dict[str, Any], title: str) -> dict[str, Any] | None:
+    """Build the Properties Library schema of an entity's parameter, or None."""
+    fields = parameter_fields(spec, caps)
+    if not fields:
+        return None
+    properties: dict[str, Any] = {}
+    for order, f in enumerate(fields, 1):
+        prop: dict[str, Any] = {"title": f.name.replace("_", " ").capitalize(), "order": order}
+        svc = next((s for s in spec.services if s.name == f.service), None)
+        param = svc.params.get(f.arg) if svc and f.arg else None
+        if f.kind == "bool":
+            prop["type"] = "boolean"
+        elif f.kind == "string":
+            prop["type"] = "string"
+            options = list(param.options) or list(caps.get(param.options_attr) or []) if param else []
+            if options:
+                prop["enum"] = options
+        else:
+            prop["type"] = "integer" if f.kind == "int" else "number"
+            if param is not None:
+                low, high = _bounds(param, caps)
+                if low is not None:
+                    prop["minimum"] = low
+                if high is not None:
+                    prop["maximum"] = high
+        properties[f.name] = prop
+    return {
+        "$schema": JSON_SCHEMA,
+        "type": "object",
+        "title": title,
+        "additionalProperties": False,  # the platform adds it, so we send it
+        "properties": properties,
+    }
+
+
+def parameter_to_service_calls(
+    entity_id: str, new: Any, current: dict[str, Any], caps: dict[str, Any]
+) -> list[tuple[str, str, dict[str, Any]]]:
+    """Turn a parameter update into validated service calls.
+
+    new is the whole object sent by Cumulocity, current the object built from the
+    live state. Only fields that differ cause a call. Returns (domain, service,
+    data) tuples or raises OperationError.
+    """
+    if not isinstance(new, dict):
+        raise OperationError("The parameter value must be an object")
+    domain = entity_id.split(".", 1)[0]
+    fields = {f.name: f for f in parameter_fields(spec_for(domain), caps)}
+    unknown = sorted(set(new) - set(fields))
+    if unknown:
+        raise OperationError(f"Fields not available for {entity_id}: {', '.join(unknown)}")
+    changed = {n: v for n, v in new.items() if n not in current or current[n] != v}
+    if not changed:
+        return []
+    power_on: bool | None = None
+    if "power" in fields:
+        if "power" in changed and not isinstance(changed["power"], bool):
+            raise OperationError("power must be true or false")
+        power_on = new.get("power", current.get("power"))
+    others = {n: v for n, v in changed.items() if n != "power"}
+    plan: list[tuple[str, dict[str, Any]]] = []
+    if changed.get("power") is False:
+        plan.append(("turn_off", {}))  # nothing else applies to an entity that is off
+    else:
+        if power_on is False and others:
+            raise OperationError(
+                f"{entity_id} is off. Switch it on to change {', '.join(sorted(others))}"
+            )
+        by_service: dict[str, dict[str, Any]] = {}
+        for name, value in others.items():
+            by_service.setdefault(fields[name].service, {})[fields[name].arg] = value
+        if changed.get("power") is True and "turn_on" not in by_service:
+            plan.append(("turn_on", {}))
+        plan.extend(by_service.items())
+    return [
+        validate_service_call({"entity_id": entity_id, "service": s, "data": d}, {entity_id: caps})
+        for s, d in plan
+    ]

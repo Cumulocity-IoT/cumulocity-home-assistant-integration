@@ -233,7 +233,7 @@ def test_climate_setpoint_change_sends_measurement_and_per_entity_fragment():
     frags = fwd._fragments["dev1"]
     assert frags["c8y_HomeAssistantState_climate_hall"]["attributes"]["temperature"] == 22
     assert "c8y_HomeAssistantControl_climate_hall" in frags
-    assert frags["c8y_SupportedOperations"] == ["c8y_HomeAssistantServiceCall"]
+    assert frags["c8y_SupportedOperations"] == ["c8y_HomeAssistantServiceCall", "c8y_ParameterUpdate"]
     assert frags["com_cumulocity_model_Agent"] == {}  # Cumulocity needs an agent for operations
     # another entity of the device never ends up in this entity's fragment
     assert not any("light" in name for name in frags)
@@ -391,8 +391,7 @@ class OpsClient:
         self.deleted_events.append(event_id)
 
     async def list_operations(self, status, fragment_type):
-        assert fragment_type == "c8y_HomeAssistantServiceCall"
-        return self.lists[status]
+        return [o for o in self.lists[status] if fragment_type in o]
 
     async def update_operation(self, op_id, status, reason=None, extra=None):
         self.updates.append((op_id, status, reason))
@@ -556,4 +555,177 @@ def test_snapshot_does_not_accept_parameters():
         await handler.async_poll()
         assert client.updates[-1][1] == "FAILED" and not client.events
 
+    asyncio.run(main())
+
+
+# ------------------------------------------------------------ device parameters
+
+
+class ParamClient(FakeClient):
+    """Adds the Properties Library calls."""
+
+    def __init__(self, existing=None, error=None):
+        super().__init__()
+        self.alive = {"m1"}
+        self.definitions = dict(existing or {})
+        self.saved = []
+        self.deleted = []
+        self.error = error
+
+    async def list_property_definitions(self, prefix):
+        return {k: v for k, v in self.definitions.items() if k.startswith(prefix)}
+
+    async def save_property_definition(self, identifier, schema, exists):
+        if self.error:
+            raise self.error
+        self.saved.append((identifier, exists))
+        self.definitions[identifier] = schema
+
+    async def delete_property_definition(self, identifier):
+        self.deleted.append(identifier)
+        self.definitions.pop(identifier, None)
+
+
+def param_forwarder(client, entities=None):
+    fwd = control_forwarder(entities or {"climate.hall": "dev1"})
+    fwd.client = client
+    fwd._device_ids = {"dev1": "m1"}
+    return fwd
+
+
+def test_controllable_entity_becomes_object_parameter():
+    fwd = param_forwarder(ParamClient())
+    fwd._process_state(FakeState("climate.hall", "heat", temperature=21, **CLIMATE_ATTRS), None, initial=True)
+    assert fwd._param_current["dev1"]["ha_climate_hall"] == {"target_temperature": 21, "hvac_mode": "heat"}
+    assert fwd._param_defs["ha_climate_hall"]["properties"]["hvac_mode"]["enum"] == ["off", "heat"]
+    assert fwd._fragments["dev1"]["c8y_SupportedOperations"] == [
+        "c8y_HomeAssistantServiceCall", "c8y_ParameterUpdate",
+    ]
+
+
+def test_flush_creates_definition_then_sends_changed_parameters_once():
+    async def main():
+        client = ParamClient()
+        fwd = param_forwarder(client)
+        state = FakeState("climate.hall", "heat", temperature=21, **CLIMATE_ATTRS)
+        fwd._process_state(state, None, initial=True)
+        await fwd.async_flush()
+        assert client.saved == [("ha_climate_hall", False)]
+        sent = [e for e in client.events if e["type"] == "c8y_ParameterUpdate"]
+        assert len(sent) == 1
+        assert sent[0]["source"] == {"id": "m1"}
+        assert sent[0]["ha_climate_hall"] == {"target_temperature": 21, "hvac_mode": "heat"}
+        # real time with an offset: the platform keeps the value of the newest event
+        assert datetime.datetime.fromisoformat(sent[0]["time"]).tzinfo is not None
+        # nothing changed: no new event and no new definition call
+        await fwd.async_flush()
+        assert len([e for e in client.events if e["type"] == "c8y_ParameterUpdate"]) == 1
+        assert len(client.saved) == 1
+        # a new setpoint is reported
+        fwd._process_state(FakeState("climate.hall", "heat", temperature=22, **CLIMATE_ATTRS), state)
+        await fwd.async_flush()
+        sent = [e for e in client.events if e["type"] == "c8y_ParameterUpdate"]
+        assert sent[-1]["ha_climate_hall"]["target_temperature"] == 22
+    asyncio.run(main())
+
+
+def test_existing_identical_definition_is_not_written_again():
+    async def main():
+        probe = param_forwarder(ParamClient())
+        probe._process_state(FakeState("climate.hall", "heat", **CLIMATE_ATTRS), None, initial=True)
+        schema = probe._param_defs["ha_climate_hall"]
+        client = ParamClient(existing={"ha_climate_hall": schema})
+        fwd = param_forwarder(client)
+        fwd._process_state(FakeState("climate.hall", "heat", **CLIMATE_ATTRS), None, initial=True)
+        await fwd.async_flush()
+        assert client.saved == []
+    asyncio.run(main())
+
+
+def test_missing_permission_blocks_parameters_and_keeps_operations():
+    async def main():
+        client = ParamClient(error=client_mod.CumulocityPermissionError("HTTP 403"))
+        fwd = param_forwarder(client)
+        fwd._process_state(FakeState("climate.hall", "heat", **CLIMATE_ATTRS), None, initial=True)
+        await fwd.async_flush()
+        assert fwd._params_blocked
+        assert not fwd._param_current["dev1"]
+        assert not [e for e in client.events if e["type"] == "c8y_ParameterUpdate"]
+        assert fwd._fragments["dev1"]["c8y_SupportedOperations"] == ["c8y_HomeAssistantServiceCall"]
+        # later states do not bring parameters back
+        fwd._process_state(FakeState("climate.hall", "heat", temperature=23, **CLIMATE_ATTRS), None)
+        assert not fwd._params["dev1"]
+    asyncio.run(main())
+
+
+def test_parameters_can_be_switched_off_and_follow_control():
+    for options in ({"parameters": False}, {"control": False}):
+        fwd = param_forwarder(ParamClient())
+        fwd.entry.options = {"min_interval": 0, **options}
+        fwd._process_state(FakeState("climate.hall", "heat", **CLIMATE_ATTRS), None, initial=True)
+        assert not fwd._param_defs
+        assert "c8y_ParameterUpdate" not in (fwd._fragments["dev1"]["c8y_SupportedOperations"] or [])
+
+
+def test_removed_entity_deletes_only_its_own_definition():
+    async def main():
+        client = ParamClient()
+        fwd = param_forwarder(client)
+        fwd._process_state(FakeState("climate.hall", "heat", **CLIMATE_ATTRS), None, initial=True)
+        await fwd.async_flush()
+        fwd._entities.clear()
+        fwd._prune_fragments()
+        assert fwd._fragments["dev1"]["ha_climate_hall"] is None
+        await fwd.async_flush()
+        assert client.deleted == ["ha_climate_hall"]
+    asyncio.run(main())
+
+
+def param_op(op_id, value, name="ha_climate_hall", created="2026-12-18T09:00:30Z"):
+    return {
+        "id": op_id, "deviceId": "m1", "creationTime": created,
+        "c8y_ParameterUpdate": {}, "c8y_ParameterUpdate_" + name: {}, name: value,
+    }
+
+
+def make_param_handler(ops):
+    handler, client, calls = make_handler(ops)
+    fwd = handler.forwarder
+    fwd.hass.states.get = lambda e: FakeState(e, "heat", temperature=21, **CLIMATE_ATTRS)
+    handler.hass.async_create_task = lambda coro: coro.close()
+    return handler, client, calls, fwd
+
+
+def test_parameter_operation_runs_changed_fields_as_service_calls():
+    async def main():
+        handler, client, calls, _ = make_param_handler([])
+        handler.forwarder._process_state(
+            FakeState("climate.hall", "heat", temperature=21, **CLIMATE_ATTRS), None, initial=True
+        )
+        client.lists["PENDING"] = [param_op("1", {"target_temperature": 23, "hvac_mode": "heat"})]
+        await handler.async_poll()
+        assert client.updates == [("1", "EXECUTING", None), ("1", "SUCCESSFUL", None)]
+        assert calls == [("climate", "set_temperature", {"entity_id": "climate.hall", "temperature": 23}, True)]
+    asyncio.run(main())
+
+
+def test_parameter_operation_failures_never_call_a_service():
+    async def main():
+        for value, name, reason in (
+            ({"target_temperature": 99}, "ha_climate_hall", "outside the allowed range"),
+            ({"fan_mode": "high"}, "ha_climate_hall", "Fields not available"),
+            ({"power": True}, "ha_unknown", "not a parameter of this device"),
+        ):
+            handler, client, calls, _ = make_param_handler([])
+            client.lists["PENDING"] = [param_op("1", value, name)]
+            await handler.async_poll()
+            assert calls == []
+            assert client.updates[-1][1] == "FAILED" and reason in client.updates[-1][2]
+        # two parameters in one operation are not supported
+        handler, client, calls, _ = make_param_handler([])
+        bad = param_op("2", {"target_temperature": 22})
+        bad["c8y_ParameterUpdate_ha_other"] = {}
+        client.lists["PENDING"] = [bad]
+        await handler.async_poll()
+        assert calls == [] and "exactly one parameter" in client.updates[-1][2]
     asyncio.run(main())

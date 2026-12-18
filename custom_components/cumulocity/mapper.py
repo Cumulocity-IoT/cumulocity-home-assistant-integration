@@ -17,6 +17,7 @@ from .const import (
     ENTITY_EVENT_TYPE,
     MEASUREMENT_TYPE,
     NON_NUMERIC_DEVICE_CLASSES,
+    PARAMETER_UPDATE,
     SENSOR_DOMAINS,
     SENSOR_EVENT_TYPE,
     SNAPSHOT_EVENT_TYPE,
@@ -319,4 +320,18 @@ def build_snapshot_event(entity_id: str, name: str, time: str) -> dict[str, Any]
             "friendly_name": name,
             "domain": entity_id.split(".", 1)[0],
         },
+    }
+
+
+def build_parameter_event(values: dict[str, Any], time: str) -> dict[str, Any]:
+    """Build the c8y_ParameterUpdate event that reports parameter values (without 'source').
+
+    values maps parameter name to its object. The platform copies them onto the
+    managed object. It keeps the value of the event with the newest time.
+    """
+    return {
+        "type": PARAMETER_UPDATE,
+        "time": time,
+        "text": "Home Assistant parameters updated",
+        **values,
     }

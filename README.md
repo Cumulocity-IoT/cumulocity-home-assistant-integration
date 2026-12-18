@@ -76,6 +76,10 @@ Controllable entities publish what they accept in `c8y_HomeAssistantControl_<key
 
 The integration checks every operation against the published capabilities and only then calls the Home Assistant service. Unknown services, parameters that are not listed, values outside the published ranges, and entities of devices that are not forwarded are rejected with a failure reason. Operations are fetched every 5 seconds (configurable). An operation that is older than 5 minutes when it is picked up is failed, not executed, and so is one interrupted by a restart.
 
+### Device parameters
+
+Entities with settable values also appear on the **Parameters** tab of the device in Device management, one parameter per entity (for example `ha_light_kitchen` with `power` and `brightness`). Editing a value creates a `c8y_ParameterUpdate` operation, which the integration runs as Home Assistant service calls with the same checks as above. The integration creates the property definitions in the Properties Library for this and reports the values with `c8y_ParameterUpdate` events. It needs the Digital Twin Manager (`dtm`) and `device-parameter` microservices on the tenant and a user who may create property definitions. Without them a Repairs issue is shown and control still works through operations. Turn it off with **Show controls as device parameters**. Locks, alarm panels, buttons, scenes, scripts, vacuums and cameras stay operations only.
+
 ### Camera snapshots
 
 A camera offers the service `snapshot`:

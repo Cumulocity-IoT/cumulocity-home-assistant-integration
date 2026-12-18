@@ -189,6 +189,98 @@ Not part of 0.2.0. Replaces polling with real-time delivery over a single WebSoc
 
 `camera` offers one service, `snapshot`, without parameters. It is not a Home Assistant service call: the integration fetches the image (`camera.async_get_image`), creates an event `c8y_HomeAssistantSnapshot` on the device, and attaches the image to the event with a multipart upload (`POST /event/events/{id}/binaries`, field `file`; verified on a test tenant). The image is not attached to the operation. The operation only gets `c8y_HomeAssistantResult: {event_id}`. If the upload fails the event is deleted again, so there is no event without a picture. Images over 10 MB are rejected. No live stream: that needs a way for Cumulocity to reach Home Assistant and is a separate topic.
 
+### 4.9 Controls as device parameters (plan)
+
+Status: implemented on main, not released. Checked with a spike on a test tenant (results below). Manual test of the Parameters tab with Home Assistant is still open (milestone 10.7).
+
+Goal: the settable values of an entity appear on the **Parameters** tab of the device in Device management, where a user can edit them. An edit creates a `c8y_ParameterUpdate` operation, which the integration runs as a Home Assistant service call. `c8y_HomeAssistantServiceCall` (4.1) stays for commands and for security-sensitive domains.
+
+#### Model: one object parameter per entity
+
+Each entity with settable values gets one parameter, an object on the device managed object. The key is `ha_<key>` (same `<key>` as in 3.2).
+
+```json
+"ha_light_kitchen": {"power": true, "brightness": 30, "color_temp_kelvin": 2700}
+"ha_climate_hallway_thermostat": {"target_temperature": 21.5, "hvac_mode": "heat", "preset_mode": "eco"}
+```
+
+Why an object and not one scalar per setting: the identifier is both the Properties Library definition and the fragment name, and the library is tenant-wide. One definition per entity keeps the count low. A top-level scalar also showed an empty edit field in the UI in the spike, although the managed object held the value.
+
+| Domain | Fields | Service per changed field |
+|---|---|---|
+| switch, input_boolean, siren | `power` | `turn_on` / `turn_off` |
+| light | `power`, `brightness` (0-100), `color_temp_kelvin` | `turn_on` (with the changed values) / `turn_off` |
+| climate | `target_temperature`, `hvac_mode`, `preset_mode`, `fan_mode` | `set_temperature`, `set_hvac_mode`, `set_preset_mode`, `set_fan_mode` |
+| water_heater | `target_temperature`, `operation_mode` | `set_temperature`, `set_operation_mode` |
+| cover, valve | `position` (0-100) | `set_cover_position`, `set_valve_position` |
+| fan | `power`, `percentage`, `preset_mode` | `turn_on` / `turn_off`, `set_percentage`, `set_preset_mode` |
+| humidifier | `power`, `humidity`, `mode` | `turn_on` / `turn_off`, `set_humidity`, `set_mode` |
+| number, input_number | `value` | `set_value` |
+| select, input_select | `option` | `select_option` |
+| media_player | `power`, `volume_level` (0-1), `source` | `turn_on` / `turn_off`, `volume_set`, `select_source` |
+| lock, alarm_control_panel, button, scene, script, vacuum, camera | none | stay on `c8y_HomeAssistantServiceCall` (commands, codes, opt-in) |
+
+Only fields the entity supports are included (narrowed by `supported_features` as in 3.1).
+
+#### Property definitions (Properties Library)
+
+- One definition per parameter through the DTM API: `POST /service/dtm/definitions/properties`, identifier `ha_<key>`, contexts `["asset", "event", "operation"]`. The context `operation` makes it editable, `asset` and `event` let the platform mirror values onto the managed object. An existing one is replaced with `PUT .../properties/<id>?contexts=asset,event,operation`, and the body needs `identifier` as well. `GET /service/dtm/definitions/properties` returns `{definitions: [...], statistics}` and is paged.
+- `jsonSchema` is an object schema (draft-07). The title is the entity name. Each field gets its type, and the range, step or `enum` from the capabilities fragment (3.4), so the edit form shows the limits of that entity.
+- Reconcile before the first parameter event and whenever the schema of an entity changes: the existing definitions with the prefix `ha_` are read once, a definition is written only when it differs (the schema carries `additionalProperties: false`, which the platform adds anyway).
+- Delete a definition only when the entity is gone or no longer controllable, and only if this config entry created it (the identifiers are persisted in the store). An entity that is just unavailable keeps its definition. The identifier has no instance part, so two Home Assistant instances on one tenant with the same entity ID would share (and overwrite) a definition. Not handled.
+- Delete needs all three contexts: `DELETE /service/dtm/definitions/properties/<id>?contexts=asset,event,operation`. Reading a single definition needs a `contexts` query as well.
+- Fixed library definitions per domain are not enough: ranges and modes differ per entity.
+
+#### Device declaration
+
+`c8y_SupportedOperations` lists `c8y_HomeAssistantServiceCall` and `c8y_ParameterUpdate`. The agent marker stays (see the changes at the top).
+
+#### Home Assistant to Cumulocity
+
+- Parameters are reported with an event, not by writing the fragment. The platform (the `device-parameter` microservice) mirrors the values of events of type `c8y_ParameterUpdate` onto the managed object within about 0.3 s.
+- The event carries the whole parameter object: `POST /event/events` with `type: c8y_ParameterUpdate`, `text`, `time`, and `{"ha_light_kitchen": {...}}`.
+- The platform keeps the event with the newest `time`, not the last one that arrived. The integration always sends the actual current time. Never reuse or set a time in the future, or later events with an older time are ignored.
+- The integration only sends an event when the parameter object changed (the platform does this change detection only for SmartREST).
+- Sent with the flush (every 10 s), one event per device with all changed parameters, and once at startup so the tab is filled. A changed value that was not sent yet is replaced by the newer one.
+
+#### Cumulocity to Home Assistant
+
+The operation, as created by the UI (verified):
+
+```json
+{
+  "deviceId": "12345",
+  "description": "Update parameter 'Kitchen light'",
+  "c8y_ParameterUpdate": {},
+  "c8y_ParameterUpdate_ha_light_kitchen": {},
+  "ha_light_kitchen": {"power": true, "brightness": 20}
+}
+```
+
+The operation carries the whole object.
+
+1. Source: the polling handler (4.3) also fetches `fragmentType=c8y_ParameterUpdate`.
+2. Mapping: a pure function in `domains.py`, `parameter_to_service_calls(key, value, state, capabilities)`, compares the object with the current state and returns one service call per changed field. Unknown keys and fields are rejected.
+3. Validation: each call goes through `validate_service_call`, so ranges, lists and the control options (4.5) apply as before. One invalid field fails the whole operation before anything runs.
+4. Lifecycle as in 4.4: `EXECUTING`, run the calls in order, then `SUCCESSFUL` or `FAILED` with a reason. The expiry rule (5 minutes) applies. The result event is not sent by the handler. The state change caused by the service call is forwarded like any other, so the Parameters tab shows what the device really did, and a flush is triggered right after the calls.
+5. When the object carries no change compared with the live state, the operation is `SUCCESSFUL` without a service call. If power is switched off, other changed fields are ignored. If the entity is off and only other fields changed, the operation fails with a reason.
+
+#### Spike results (test tenant, December 2026)
+
+- A definition with the contexts `asset`, `event`, `operation` can be created for an object schema with typed fields.
+- The Parameters tab shows the object as one row with editable fields (labels are the property names, the row title is the definition title). A bare top-level scalar showed an empty field.
+- A `c8y_ParameterUpdate` event with an object is mirrored onto the managed object.
+- The UI edit creates the operation shown above. The description uses the definition title.
+- An event with an older `time` does not overwrite a newer one.
+
+#### Open points
+
+- Which Cumulocity role the integration user needs to create and delete definitions (probably a DTM admin role). Without it (HTTP 403), or without the `dtm` microservice (HTTP 404), the integration stops using parameters, raises the Repairs issue `parameters_unavailable`, and keeps controls on the service-call operation. It does not retry until it is reloaded.
+- The `device-parameter` microservice must be subscribed too. It is not checked, without it the values are not copied onto the device.
+- Turning the option off does not remove `ha_*` values and definitions that already exist.
+- The empty field for a top-level scalar was not explained. Not needed with the object model.
+- Fields with the `enum` and range limits: check that the edit form enforces them as expected.
+
 ## 5. Code changes
 
 ### 5.1 New `domains.py` (pure, no HA imports)
@@ -218,6 +310,8 @@ One table of `DomainSpec` entries: numeric attributes with transforms, event att
 
 `list_operations(...)`, `update_operation(id, status, failure_reason=None)`.
 
+For 4.9: `list_property_definitions()`, `upsert_property_definition(...)`, `delete_property_definition(id)` (DTM API), and `create_parameter_event(...)`.
+
 ### 5.6 Config flow
 
 - The device selector no longer filters by domain.
@@ -238,6 +332,14 @@ The store version stays 1. Nothing new is persisted. Initial sync at start rebui
 7. Options (control toggles, poll interval), permissions repair, strings, translations, logbook entries.
 8. Docs: SPECIFICATION (Phase 1.5 section, Phase 2 unchanged), README "What is sent" and "Controlling devices", permissions, release notes. Release 0.2.0.
 9. Manual test against a real tenant: thermostat setpoint and mode, cover position, light brightness, rejected operation (out of range, unknown service), restart during an operation.
+10. Controls as device parameters (4.9):
+    1. Done. Spike on a test tenant (see 4.9).
+    2. Done. Parameter table and `parameter_to_service_calls` in `domains.py`, with tests.
+    3. Done. DTM client methods, definition reconcile, permission and microservice failure with a Repairs issue.
+    4. Done. Forwarder: parameter events with the current time, change detection, startup sync. `c8y_ParameterUpdate` in `c8y_SupportedOperations`.
+    5. Done. Operation handler: parameter operations and lifecycle.
+    6. Done. Option "Show controls as device parameters" (default on), docs (`OPERATIONS.md`, README). Release notes open.
+    7. Manual test: edit a light, a thermostat and a cover in the Parameters tab, an out-of-range edit, Home Assistant offline.
 
 ## 7. Decisions
 
@@ -250,4 +352,6 @@ The store version stays 1. Nothing new is persisted. Initial sync at start rebui
 | Control defaults | "Allow control from Cumulocity" on. Locks and alarm panels off until enabled. |
 | Delivery | Polling every 5 s (configurable) in 0.2.0. Later replaced by Notifications 2.0 with one subscription name and one WebSocket for all devices, polling as fallback (4.7). |
 
-No open decisions.
+| Device parameters | Controls with settable values are also exposed as one object parameter per entity on the Parameters tab (4.9). One DTM definition per entity, generated by the integration. `c8y_HomeAssistantServiceCall` stays for commands, locks and alarm panels. |
+
+Open points for 4.9 are listed there (role for definitions, microservice checks).
